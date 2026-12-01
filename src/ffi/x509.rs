@@ -7,10 +7,10 @@ use aws_lc_sys::{
     ASN1_TIME_set_posix, ASN1_TIME_to_posix, BASIC_CONSTRAINTS_new, BN_bin2bn, BN_bn2bin,
     BN_is_negative, BN_num_bytes, BN_to_ASN1_INTEGER, EVP_sha256, EXTENDED_KEY_USAGE_new,
     NID_basic_constraints, NID_client_auth, NID_ecdsa_with_SHA256, NID_ecdsa_with_SHA384,
-    NID_ext_key_usage, NID_ext_req, NID_key_usage, NID_server_auth, NID_sha256WithRSAEncryption,
-    NID_sha384WithRSAEncryption, NID_subject_alt_name, OBJ_nid2obj, OBJ_obj2nid,
-    OPENSSL_sk_new_null, OPENSSL_sk_push, PEM_write_bio_X509, PEM_write_bio_X509_REQ, RAND_bytes,
-    X509V3_EXT_i2d, X509V3_get_d2i, X509_ALGOR_get0, X509_NAME_entry_count,
+    NID_ext_key_usage, NID_ext_req, NID_key_usage, NID_ms_ext_req, NID_server_auth,
+    NID_sha256WithRSAEncryption, NID_sha384WithRSAEncryption, NID_subject_alt_name, OBJ_nid2obj,
+    OBJ_obj2nid, OPENSSL_sk_new_null, OPENSSL_sk_push, PEM_write_bio_X509, PEM_write_bio_X509_REQ,
+    RAND_bytes, X509V3_EXT_i2d, X509V3_get_d2i, X509_ALGOR_get0, X509_NAME_entry_count,
     X509_REQ_add_extensions, X509_REQ_get0_signature, X509_REQ_get_attr_by_NID,
     X509_REQ_get_extensions, X509_REQ_get_pubkey, X509_REQ_get_subject_name, X509_REQ_new,
     X509_REQ_set_pubkey, X509_REQ_set_subject_name, X509_REQ_set_version, X509_REQ_sign,
@@ -29,7 +29,7 @@ use super::owned::{
     DistinguishedName, ExtendedKeyUsage, Extension, PrivateKey, PublicKey, Stack,
 };
 use super::pem;
-use super::{Error, Result};
+use super::{Error, ErrorQueueGuard, Result};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CertificateProfile {
@@ -51,6 +51,7 @@ pub(crate) struct CertificateParams<'a> {
 
 impl Certificate {
     pub(crate) fn from_der(input: &[u8]) -> Result<Self> {
+        let _errors = ErrorQueueGuard::new();
         let length = der::input_length(input)?;
         let mut cursor = input.as_ptr();
         // SAFETY: `cursor` points to `length` readable bytes. A null output
@@ -86,6 +87,7 @@ impl Certificate {
     }
 
     pub(crate) fn to_pem(&self) -> Result<String> {
+        let _errors = ErrorQueueGuard::new();
         let bio = pem::output()?;
         // SAFETY: `bio` and `self` remain live for the duration of the call.
         if unsafe { PEM_write_bio_X509(bio.as_ptr(), self.as_ptr()) } != 1 {
@@ -95,6 +97,7 @@ impl Certificate {
     }
 
     pub(crate) fn public_key(&self) -> Result<PublicKey> {
+        let _errors = ErrorQueueGuard::new();
         // SAFETY: `self` is live and AWS-LC returns a newly owned key reference.
         unsafe { PublicKey::from_raw_supported(X509_get_pubkey(self.as_ptr())) }
     }
@@ -112,6 +115,7 @@ impl Certificate {
     }
 
     pub(crate) fn subject_alt_names(&self) -> Result<Vec<SubjectAlternativeName>> {
+        let _errors = ErrorQueueGuard::new();
         let mut critical = -1;
         // SAFETY: `self` is live. For subjectAltName, AWS-LC returns a newly
         // owned GENERAL_NAMES value on success.
@@ -134,6 +138,7 @@ impl Certificate {
     }
 
     pub(crate) fn serial_number(&self) -> Result<Vec<u8>> {
+        let _errors = ErrorQueueGuard::new();
         // SAFETY: The returned integer is borrowed from live `self`.
         let integer = unsafe { X509_get0_serialNumber(self.as_ptr()) };
         if integer.is_null() {
@@ -161,6 +166,7 @@ impl Certificate {
     }
 
     pub(crate) fn verify_signature(&self, issuer_key: &PublicKey) -> Result<()> {
+        let _errors = ErrorQueueGuard::new();
         // SAFETY: Both handles remain live for the call.
         if unsafe { X509_verify(self.as_ptr(), issuer_key.as_ptr()) } == 1 {
             Ok(())
@@ -200,6 +206,7 @@ impl Certificate {
     }
 
     pub(crate) fn can_issue(&self, subordinate_ca: bool) -> bool {
+        let _errors = ErrorQueueGuard::new();
         // SAFETY: `self` contains a live certificate for each read-only call.
         if unsafe { X509_check_ca(self.as_ptr()) } != 1 {
             return false;
@@ -239,6 +246,7 @@ impl Certificate {
 
 impl CertificateRequest {
     pub(crate) fn from_der(input: &[u8]) -> Result<Self> {
+        let _errors = ErrorQueueGuard::new();
         let length = der::input_length(input)?;
         let mut cursor = input.as_ptr();
         // SAFETY: `cursor` points to `length` readable bytes. A null output
@@ -265,6 +273,7 @@ impl CertificateRequest {
     }
 
     pub(crate) fn to_pem(&self) -> Result<String> {
+        let _errors = ErrorQueueGuard::new();
         let bio = pem::output()?;
         // SAFETY: `bio` and `self` remain live for the duration of the call.
         if unsafe { PEM_write_bio_X509_REQ(bio.as_ptr(), self.as_ptr()) } != 1 {
@@ -274,6 +283,7 @@ impl CertificateRequest {
     }
 
     pub(crate) fn public_key(&self) -> Result<PublicKey> {
+        let _errors = ErrorQueueGuard::new();
         // SAFETY: `self` is live and AWS-LC returns a newly owned key reference.
         unsafe { PublicKey::from_raw_supported(X509_REQ_get_pubkey(self.as_ptr())) }
     }
@@ -285,14 +295,18 @@ impl CertificateRequest {
     }
 
     pub(crate) fn subject_alt_names(&self) -> Result<Vec<SubjectAlternativeName>> {
+        let _errors = ErrorQueueGuard::new();
         // SAFETY: `self` is live. AWS-LC returns a newly owned extension stack.
         let extensions = unsafe { X509_REQ_get_extensions(self.as_ptr()) };
         if extensions.is_null() {
             // SAFETY: `self` is live; this only inspects request attributes.
-            return if unsafe { X509_REQ_get_attr_by_NID(self.as_ptr(), NID_ext_req, -1) } == -1 {
-                Ok(Vec::new())
-            } else {
+            let has_extension_request = [NID_ext_req, NID_ms_ext_req]
+                .into_iter()
+                .any(|nid| unsafe { X509_REQ_get_attr_by_NID(self.as_ptr(), nid, -1) } != -1);
+            return if has_extension_request {
                 Err(Error::InvalidEncoding)
+            } else {
+                Ok(Vec::new())
             };
         }
         // SAFETY: The returned stack owns X509_EXTENSION values.
@@ -315,6 +329,7 @@ impl CertificateRequest {
     }
 
     pub(crate) fn verify_signature(&self) -> Result<()> {
+        let _errors = ErrorQueueGuard::new();
         self.validate_signature_algorithm()?;
         let public_key = self.public_key()?;
         // SAFETY: Both handles remain live for the call.
@@ -339,6 +354,7 @@ impl CertificateRequest {
         subject_alt_names: &[SubjectAlternativeName],
         key: &PrivateKey,
     ) -> Result<Self> {
+        let _errors = ErrorQueueGuard::new();
         // SAFETY: AWS-LC returns a new owned request.
         let request = unsafe { Self::from_raw(X509_REQ_new()) }?;
         // SAFETY: All inputs remain live; the setters copy or retain their
@@ -424,6 +440,7 @@ fn decode_subject_alt_names(
 }
 
 fn read_time(time: *const aws_lc_sys::ASN1_TIME) -> Result<i64> {
+    let _errors = ErrorQueueGuard::new();
     if time.is_null() {
         return Err(Error::InvalidEncoding);
     }
@@ -441,6 +458,7 @@ fn build_certificate(
     issuer_name: *mut aws_lc_sys::X509_NAME,
     issuer_key: *mut aws_lc_sys::EVP_PKEY,
 ) -> Result<Certificate> {
+    let _errors = ErrorQueueGuard::new();
     if params.not_before > params.not_after {
         return Err(Error::InvalidEncoding);
     }
@@ -664,7 +682,10 @@ impl ExtensionStack {
 mod tests {
     use std::ptr;
 
-    use aws_lc_sys::{NID_subject_alt_name, X509_get_ext_d2i};
+    use aws_lc_sys::{
+        NID_ext_req, NID_ms_ext_req, NID_subject_alt_name, X509_REQ_add1_attr_by_NID, X509_REQ_new,
+        X509_get_ext_d2i, X509_new, V_ASN1_OCTET_STRING,
+    };
 
     use crate::ffi::verify::{verify_chain, Purpose, VerificationSubject};
     use crate::ffi::{
@@ -673,6 +694,43 @@ mod tests {
     };
 
     use super::{CertificateParams, CertificateProfile};
+
+    #[test]
+    fn missing_decoded_public_keys_are_invalid_encoding() {
+        let certificate = unsafe { Certificate::from_raw(X509_new()) }.unwrap();
+        let request = unsafe { CertificateRequest::from_raw(X509_REQ_new()) }.unwrap();
+
+        assert!(matches!(
+            certificate.public_key(),
+            Err(Error::InvalidEncoding)
+        ));
+        assert!(matches!(request.public_key(), Err(Error::InvalidEncoding)));
+    }
+
+    #[test]
+    fn rejects_malformed_extension_requests() {
+        for nid in [NID_ext_req, NID_ms_ext_req] {
+            let request = unsafe { CertificateRequest::from_raw(X509_REQ_new()) }.unwrap();
+            assert_eq!(request.subject_alt_names().unwrap(), []);
+
+            assert_eq!(
+                unsafe {
+                    X509_REQ_add1_attr_by_NID(
+                        request.as_ptr(),
+                        nid,
+                        V_ASN1_OCTET_STRING,
+                        [0].as_ptr(),
+                        1,
+                    )
+                },
+                1
+            );
+            assert!(matches!(
+                request.subject_alt_names(),
+                Err(Error::InvalidEncoding)
+            ));
+        }
+    }
 
     fn self_signed_certificate(subject: &DistinguishedName, key: &PrivateKey) -> Certificate {
         Certificate::self_signed(
@@ -1258,6 +1316,11 @@ mod tests {
         .expect("leaf certificate construction should succeed");
         leaf.verify_signature(&ca_public_key)
             .expect("issuer signature should verify");
+        assert!(matches!(
+            leaf.verify_signature(&leaf_public_key),
+            Err(Error::Verification)
+        ));
+        assert_eq!(unsafe { aws_lc_sys::ERR_peek_error() }, 0);
 
         let der = leaf.to_der().expect("certificate encoding should succeed");
         let parsed = Certificate::from_der(&der).expect("certificate parsing should succeed");

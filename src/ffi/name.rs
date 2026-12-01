@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::ptr::{self, NonNull};
+use std::ptr;
 use std::slice;
 
 use aws_lc_sys::{
@@ -14,8 +14,8 @@ use aws_lc_sys::{
     OPENSSL_STACK,
 };
 
-use super::owned::{Asn1String, DistinguishedName, Extension, GeneralName, GeneralNames};
-use super::{Error, Result};
+use super::owned::{Asn1String, DistinguishedName, Extension, GeneralName, GeneralNames, Owned};
+use super::{Error, ErrorQueueGuard, Result};
 
 /// A distinguished-name attribute supported by the public API.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,6 +46,7 @@ impl DistinguishedName {
     pub(crate) fn new<'a>(
         entries: impl IntoIterator<Item = (NameAttribute, &'a str)>,
     ) -> Result<Self> {
+        let _errors = ErrorQueueGuard::new();
         // SAFETY: AWS-LC returns a new owned X509_NAME.
         let name = unsafe { Self::from_raw(X509_NAME_new()) }?;
         for (attribute, value) in entries {
@@ -107,6 +108,7 @@ impl NameAttribute {
 }
 
 pub(super) fn read_name(name: *const aws_lc_sys::X509_NAME) -> Result<Vec<NameEntry>> {
+    let _errors = ErrorQueueGuard::new();
     if name.is_null() {
         return Err(Error::InvalidEncoding);
     }
@@ -138,6 +140,7 @@ pub(super) fn read_name(name: *const aws_lc_sys::X509_NAME) -> Result<Vec<NameEn
 
 impl GeneralNames {
     pub(crate) fn new(names: &[SubjectAlternativeName]) -> Result<Self> {
+        let _errors = ErrorQueueGuard::new();
         // SAFETY: AWS-LC returns a new owned GENERAL_NAMES stack.
         let general_names = unsafe { Self::from_raw(GENERAL_NAMES_new()) }?;
         for name in names {
@@ -218,6 +221,7 @@ impl GeneralNames {
     }
 
     pub(crate) fn to_extension(&self, critical: bool) -> Result<Extension> {
+        let _errors = ErrorQueueGuard::new();
         // SAFETY: `self` is a GENERAL_NAMES value, the type required for the
         // subjectAltName NID. AWS-LC returns a newly owned extension.
         unsafe {
@@ -258,15 +262,13 @@ fn asn1_string_to_utf8(value: *const aws_lc_sys::ASN1_STRING) -> Result<String> 
     // success, and it must be released with OPENSSL_free.
     let length = unsafe { ASN1_STRING_to_UTF8(&mut output, value) };
     let length = usize::try_from(length).map_err(|_| Error::InvalidEncoding)?;
-    let output = NonNull::new(output).ok_or(Error::InvalidEncoding)?;
+    let output = unsafe { Owned::from_raw(output.cast(), OPENSSL_free) }
+        .map_err(|_| Error::InvalidEncoding)?;
     // SAFETY: AWS-LC initialized `length` bytes at `output`.
-    let bytes = unsafe { slice::from_raw_parts(output.as_ptr(), length) };
-    let value = std::str::from_utf8(bytes)
+    let bytes = unsafe { slice::from_raw_parts(output.as_ptr().cast::<u8>(), length) };
+    std::str::from_utf8(bytes)
         .map_err(|_| Error::InvalidEncoding)
-        .map(str::to_owned);
-    // SAFETY: `output` was allocated by AWS-LC for ASN1_STRING_to_UTF8.
-    unsafe { OPENSSL_free(output.as_ptr().cast()) };
-    value
+        .map(str::to_owned)
 }
 
 fn asn1_string_bytes(value: *const aws_lc_sys::ASN1_STRING) -> Result<Vec<u8>> {

@@ -1,13 +1,12 @@
-use std::ffi::c_void;
+use std::ffi::{c_char, c_long, c_void};
 use std::{ptr, slice};
 
 use aws_lc_sys::{
-    BIO_ctrl, BIO_get_mem_ptr, BIO_new, BIO_new_mem_buf, BIO_s_mem, OPENSSL_free, PEM_read_bio,
-    BIO_CTRL_INFO,
+    BIO_mem_contents, BIO_new, BIO_new_mem_buf, BIO_s_mem, OPENSSL_free, PEM_read_bio,
 };
 
-use super::owned::Bio;
-use super::{Error, Result};
+use super::owned::{Bio, Owned};
+use super::{Error, ErrorQueueGuard, Result};
 
 pub(super) fn input<T>(input: &str, label: &str, decode: impl Fn(&[u8]) -> Result<T>) -> Result<T> {
     let mut result = None;
@@ -26,45 +25,32 @@ pub(super) fn output() -> Result<Bio> {
     unsafe { Bio::from_raw(BIO_new(BIO_s_mem())) }
 }
 
-pub(super) fn string(bio: &Bio) -> Result<String> {
-    let mut data = ptr::null_mut::<c_void>();
-    // SAFETY: `bio` is a live memory BIO and `data` points to writable storage
-    // for the borrowed buffer pointer.
-    let length = unsafe {
-        BIO_ctrl(
-            bio.as_ptr(),
-            BIO_CTRL_INFO,
-            0,
-            ptr::addr_of_mut!(data).cast(),
-        )
-    };
-    let length = usize::try_from(length).map_err(|_| Error::Crypto)?;
-    if data.is_null() {
-        return if length == 0 {
-            Ok(String::new())
-        } else {
-            Err(Error::Crypto)
-        };
+fn contents(bio: &Bio) -> Result<(*const u8, usize)> {
+    let mut data = ptr::null();
+    let mut length = 0;
+    // SAFETY: `bio` is live and both output pointers refer to writable storage.
+    if unsafe { BIO_mem_contents(bio.as_ptr(), &mut data, &mut length) } != 1 {
+        return Err(Error::Crypto);
     }
-    // SAFETY: BIO_CTRL_INFO returned a buffer of `length` bytes owned by `bio`.
-    let bytes = unsafe { slice::from_raw_parts(data.cast::<u8>(), length) };
+    Ok((data, length))
+}
+
+pub(super) fn string(bio: &Bio) -> Result<String> {
+    let (data, length) = contents(bio)?;
+    if length == 0 {
+        return Ok(String::new());
+    }
+    if data.is_null() || length > isize::MAX as usize {
+        return Err(Error::Crypto);
+    }
+    // SAFETY: BIO_mem_contents returned a buffer of `length` bytes owned by `bio`.
+    let bytes = unsafe { slice::from_raw_parts(data, length) };
     String::from_utf8(bytes.to_vec()).map_err(|_| Error::Crypto)
 }
 
 /// Returns the unread byte offset of a memory BIO within its original buffer.
 fn remaining_offset(bio: &Bio, original_len: usize) -> Result<usize> {
-    let mut contents = ptr::null_mut::<aws_lc_sys::BUF_MEM>();
-    // SAFETY: `bio` is a live memory BIO and `contents` points to writable
-    // storage for the borrowed BUF_MEM pointer.
-    if unsafe { BIO_get_mem_ptr(bio.as_ptr(), ptr::addr_of_mut!(contents)) } != 1 {
-        return Err(Error::Crypto);
-    }
-    // An empty memory BIO reports a null buffer; it is fully consumed.
-    if contents.is_null() {
-        return Ok(original_len);
-    }
-    // SAFETY: `contents` is live and its `length` is the unread byte count.
-    let remaining = unsafe { (*contents).length };
+    let (_, remaining) = contents(bio)?;
     original_len
         .checked_sub(remaining)
         .ok_or(Error::InvalidEncoding)
@@ -80,6 +66,7 @@ pub(super) fn chain_inputs(
     label: &str,
     mut handle: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
+    let _errors = ErrorQueueGuard::new();
     if !input.is_ascii() || input.as_bytes().contains(&0) {
         return Err(Error::InvalidEncoding);
     }
@@ -144,28 +131,36 @@ pub(super) fn chain_inputs(
 
 /// Owned buffers returned by `PEM_read_bio`, released with `OPENSSL_free`.
 struct ParsedBlock {
-    name: ptr::NonNull<c_void>,
-    header: ptr::NonNull<c_void>,
-    data: ptr::NonNull<c_void>,
+    name: Owned<c_void>,
+    header: Owned<c_void>,
+    data: Owned<c_void>,
     data_len: usize,
 }
 
 impl ParsedBlock {
     /// Takes ownership of the buffers AWS-LC allocated for one PEM block.
     ///
-    /// All three pointers must be non-null AWS-LC allocations; `len` is the
-    /// decoded byte count for `data`.
+    /// Each pointer must be null or a separate AWS-LC allocation. Non-null
+    /// `name` and `header` must be NUL-terminated. Non-null `data` must be
+    /// readable for `len` bytes when `len` is nonnegative.
     unsafe fn from_raw(
         name: *mut c_char,
         header: *mut c_char,
         data: *mut u8,
-        len: std::ffi::c_long,
+        len: c_long,
     ) -> Result<Self> {
+        let (name, header, data) = unsafe {
+            (
+                Owned::from_raw(name.cast(), OPENSSL_free),
+                Owned::from_raw(header.cast(), OPENSSL_free),
+                Owned::from_raw(data.cast(), OPENSSL_free),
+            )
+        };
         let data_len = usize::try_from(len).map_err(|_| Error::InvalidEncoding)?;
         Ok(Self {
-            name: ptr::NonNull::new(name.cast::<c_void>()).ok_or(Error::InvalidEncoding)?,
-            header: ptr::NonNull::new(header.cast::<c_void>()).ok_or(Error::InvalidEncoding)?,
-            data: ptr::NonNull::new(data.cast::<c_void>()).ok_or(Error::InvalidEncoding)?,
+            name: name.map_err(|_| Error::InvalidEncoding)?,
+            header: header.map_err(|_| Error::InvalidEncoding)?,
+            data: data.map_err(|_| Error::InvalidEncoding)?,
             data_len,
         })
     }
@@ -189,19 +184,6 @@ impl ParsedBlock {
             .is_empty()
     }
 }
-
-impl Drop for ParsedBlock {
-    fn drop(&mut self) {
-        // SAFETY: each pointer was allocated by AWS-LC in `PEM_read_bio`.
-        unsafe {
-            OPENSSL_free(self.name.as_ptr());
-            OPENSSL_free(self.header.as_ptr());
-            OPENSSL_free(self.data.as_ptr());
-        }
-    }
-}
-
-use std::ffi::c_char;
 
 #[cfg(test)]
 mod tests {

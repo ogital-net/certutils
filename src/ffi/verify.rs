@@ -12,7 +12,7 @@ use aws_lc_sys::{
 };
 
 use super::owned::{Certificate, CertificateStore, CertificateStoreContext};
-use super::{Error, Result};
+use super::{Error, ErrorQueueGuard, Result};
 
 pub(crate) enum VerificationSubject<'a> {
     Dns(&'a str),
@@ -34,6 +34,7 @@ pub(crate) fn verify_chain(
     subject: Option<VerificationSubject<'_>>,
     purpose: Purpose,
 ) -> Result<()> {
+    let _errors = ErrorQueueGuard::new();
     // SAFETY: AWS-LC returns a new owned trust store.
     let store = unsafe { CertificateStore::from_raw(X509_STORE_new()) }?;
     for trust_anchor in trust_anchors {
@@ -121,7 +122,7 @@ fn set_subject(
     };
     let result = match subject {
         VerificationSubject::Dns(name) => {
-            if !name.is_ascii() || name.as_bytes().contains(&0) {
+            if name.is_empty() || !name.is_ascii() || name.as_bytes().contains(&0) {
                 return Err(Error::InvalidEncoding);
             }
             // SAFETY: The bytes are readable for `name.len()` and AWS-LC copies
@@ -174,5 +175,21 @@ impl Drop for BorrowedCertificateStack {
     fn drop(&mut self) {
         // SAFETY: This stack owns only its container, not certificate values.
         unsafe { OPENSSL_sk_free(self.0.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_lc_sys::{X509_VERIFY_PARAM_free, X509_VERIFY_PARAM_new};
+
+    #[test]
+    fn rejects_empty_dns_name() {
+        let parameters = unsafe { X509_VERIFY_PARAM_new() };
+        assert!(!parameters.is_null());
+        let result = set_subject(parameters, &VerificationSubject::Dns(""));
+        unsafe { X509_VERIFY_PARAM_free(parameters) };
+
+        assert!(matches!(result, Err(Error::InvalidEncoding)));
     }
 }

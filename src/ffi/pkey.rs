@@ -14,7 +14,7 @@ use aws_lc_sys::{
 use super::der;
 use super::owned::{BigNumber, Owned, PrivateKey, PublicKey, Rsa};
 use super::pem;
-use super::{Error, Result};
+use super::{Error, ErrorQueueGuard, Result};
 
 type PrivateKeyInfo = Owned<PKCS8_PRIV_KEY_INFO>;
 
@@ -29,6 +29,7 @@ pub(crate) enum KeyAlgorithm {
 
 impl PrivateKey {
     pub(crate) fn generate_p256() -> Result<Self> {
+        let _errors = ErrorQueueGuard::new();
         // SAFETY: This allocates a fresh EC key with no aliases.
         let key = unsafe {
             Owned::from_raw(EC_KEY_new_by_curve_name(NID_X9_62_prime256v1), EC_KEY_free)?
@@ -55,6 +56,7 @@ impl PrivateKey {
     }
 
     pub(crate) fn generate_rsa(bits: u32) -> Result<Self> {
+        let _errors = ErrorQueueGuard::new();
         // SAFETY: AWS-LC returns fresh, uniquely owned values.
         let rsa = unsafe { Rsa::from_raw(RSA_new())? };
         let exponent = unsafe { BigNumber::from_raw(BN_new())? };
@@ -88,6 +90,7 @@ impl PrivateKey {
     }
 
     pub(crate) fn from_pkcs8_der(der: &[u8]) -> Result<Self> {
+        let _errors = ErrorQueueGuard::new();
         let length = der::input_length(der)?;
         let mut cursor = der.as_ptr();
 
@@ -118,6 +121,7 @@ impl PrivateKey {
     }
 
     pub(crate) fn to_pkcs8_der(&self) -> Result<Vec<u8>> {
+        let _errors = ErrorQueueGuard::new();
         // SAFETY: `self` contains a live supported EVP_PKEY. AWS-LC returns a new
         // owned PKCS#8 object.
         let info = unsafe {
@@ -132,6 +136,7 @@ impl PrivateKey {
     }
 
     pub(crate) fn to_pkcs8_pem(&self) -> Result<String> {
+        let _errors = ErrorQueueGuard::new();
         // SAFETY: `self` contains a live supported EVP_PKEY. AWS-LC returns a new
         // owned PKCS#8 object.
         let info = unsafe {
@@ -156,12 +161,14 @@ impl PrivateKey {
     }
 
     pub(crate) fn algorithm(&self) -> Result<KeyAlgorithm> {
+        let _errors = ErrorQueueGuard::new();
         validate_supported_key(self.as_ptr(), true)
     }
 }
 
 impl PublicKey {
     pub(crate) fn from_spki_der(der: &[u8]) -> Result<Self> {
+        let _errors = ErrorQueueGuard::new();
         let length = der::input_length(der)?;
         let mut cursor = der.as_ptr();
 
@@ -184,7 +191,7 @@ impl PublicKey {
 
     pub(super) unsafe fn from_raw_supported(pointer: *mut aws_lc_sys::EVP_PKEY) -> Result<Self> {
         // SAFETY: The caller transfers one owned EVP_PKEY reference.
-        let key = unsafe { Self::from_raw(pointer) }?;
+        let key = unsafe { Self::from_raw(pointer) }.map_err(|_| Error::InvalidEncoding)?;
         validate_supported_key(key.as_ptr(), false)?;
         Ok(key)
     }
@@ -194,6 +201,7 @@ impl PublicKey {
     }
 
     pub(crate) fn to_spki_pem(&self) -> Result<String> {
+        let _errors = ErrorQueueGuard::new();
         let bio = pem::output()?;
         // SAFETY: `bio` and `self` remain live for the duration of the call.
         if unsafe { PEM_write_bio_PUBKEY(bio.as_ptr(), self.as_ptr()) } != 1 {
@@ -203,6 +211,7 @@ impl PublicKey {
     }
 
     pub(crate) fn algorithm(&self) -> Result<KeyAlgorithm> {
+        let _errors = ErrorQueueGuard::new();
         validate_supported_key(self.as_ptr(), false)
     }
 }

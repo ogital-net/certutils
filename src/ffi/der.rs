@@ -1,6 +1,6 @@
 use std::ffi::c_long;
 
-use super::{Error, Result};
+use super::{Error, ErrorQueueGuard, Result};
 
 pub(super) fn input_length(input: &[u8]) -> Result<c_long> {
     c_long::try_from(input.len()).map_err(|_| Error::InvalidEncoding)
@@ -11,6 +11,7 @@ pub(super) fn consumed_all(input: &[u8], cursor: *const u8) -> bool {
 }
 
 pub(super) fn encode(mut encode: impl FnMut(*mut *mut u8) -> i32) -> Result<Vec<u8>> {
+    let _errors = ErrorQueueGuard::new();
     let length = encode(std::ptr::null_mut());
     let length = usize::try_from(length).map_err(|_| Error::Crypto)?;
     if length == 0 {
