@@ -29,11 +29,17 @@ pub(crate) enum KeyAlgorithm {
 
 impl PrivateKey {
     pub(crate) fn generate_p256() -> Result<Self> {
+        Self::generate_ec(NID_X9_62_prime256v1)
+    }
+
+    pub(crate) fn generate_p384() -> Result<Self> {
+        Self::generate_ec(NID_secp384r1)
+    }
+
+    fn generate_ec(curve: i32) -> Result<Self> {
         let _errors = ErrorQueueGuard::new();
         // SAFETY: This allocates a fresh EC key with no aliases.
-        let key = unsafe {
-            Owned::from_raw(EC_KEY_new_by_curve_name(NID_X9_62_prime256v1), EC_KEY_free)?
-        };
+        let key = unsafe { Owned::from_raw(EC_KEY_new_by_curve_name(curve), EC_KEY_free)? };
 
         // SAFETY: `key` points to a live, uniquely owned EC_KEY.
         if unsafe { EC_KEY_generate_key(key.as_ptr()) } != 1 {
@@ -252,7 +258,7 @@ fn validate_ec(key: *mut aws_lc_sys::EVP_PKEY, require_private: bool) -> Result<
     let curve = unsafe { EC_GROUP_get_curve_name(group) };
     let algorithm = if curve == NID_X9_62_prime256v1 {
         KeyAlgorithm::EcdsaP256Sha256
-    } else if curve == NID_secp384r1 && !require_private {
+    } else if curve == NID_secp384r1 {
         KeyAlgorithm::EcdsaP384Sha384
     } else {
         return Err(Error::UnsupportedAlgorithm);
@@ -313,66 +319,20 @@ mod tests {
     use crate::ffi::{Error, PrivateKey, PublicKey};
 
     #[test]
-    fn accepts_p384_public_keys_without_expanding_private_key_support() {
-        for (curve, supported) in [
-            (aws_lc_sys::NID_secp384r1, true),
-            (aws_lc_sys::NID_secp521r1, false),
-        ] {
-            // SAFETY: AWS-LC allocates uniquely owned test keys. The wrapper
-            // supplies the matching destructor until ownership transfers below.
-            let ec_key = unsafe {
-                super::Owned::from_raw(
-                    aws_lc_sys::EC_KEY_new_by_curve_name(curve),
-                    aws_lc_sys::EC_KEY_free,
-                )
-            }
-            .unwrap();
-            // SAFETY: The EC key is live and uniquely owned during generation.
-            assert_eq!(
-                unsafe { aws_lc_sys::EC_KEY_generate_key(ec_key.as_ptr()) },
-                1
-            );
-            // SAFETY: AWS-LC allocates a new owned EVP_PKEY.
-            let key = unsafe { PrivateKey::from_raw(aws_lc_sys::EVP_PKEY_new()) }.unwrap();
-            // SAFETY: On success the live EVP_PKEY takes ownership of the EC key.
-            assert_eq!(
-                unsafe {
-                    aws_lc_sys::EVP_PKEY_assign(
-                        key.as_ptr(),
-                        aws_lc_sys::EVP_PKEY_EC,
-                        ec_key.as_ptr().cast(),
-                    )
-                },
-                1
-            );
-            std::mem::forget(ec_key);
-
-            let public_der = key.public_key_der().unwrap();
-            let public = PublicKey::from_spki_der(&public_der);
-            if supported {
-                let public = public.unwrap();
-                assert_eq!(public.algorithm().unwrap(), KeyAlgorithm::EcdsaP384Sha384);
-                assert_eq!(public.to_spki_der().unwrap(), public_der);
-                let pem = public.to_spki_pem().unwrap();
-                assert_eq!(
-                    PublicKey::from_spki_pem(&pem)
-                        .unwrap()
-                        .to_spki_der()
-                        .unwrap(),
-                    public_der
-                );
-            } else {
-                assert!(matches!(public, Err(Error::UnsupportedAlgorithm)));
-            }
-            assert!(matches!(
-                PrivateKey::from_pkcs8_der(&key.to_pkcs8_der().unwrap()),
-                Err(Error::UnsupportedAlgorithm)
-            ));
-            assert!(matches!(
-                PrivateKey::from_pkcs8_pem(&key.to_pkcs8_pem().unwrap()),
-                Err(Error::UnsupportedAlgorithm)
-            ));
-        }
+    fn rejects_p521_keys() {
+        let key = PrivateKey::generate_ec(aws_lc_sys::NID_secp521r1).unwrap();
+        assert!(matches!(
+            PublicKey::from_spki_der(&key.public_key_der().unwrap()),
+            Err(Error::UnsupportedAlgorithm)
+        ));
+        assert!(matches!(
+            PrivateKey::from_pkcs8_der(&key.to_pkcs8_der().unwrap()),
+            Err(Error::UnsupportedAlgorithm)
+        ));
+        assert!(matches!(
+            PrivateKey::from_pkcs8_pem(&key.to_pkcs8_pem().unwrap()),
+            Err(Error::UnsupportedAlgorithm)
+        ));
     }
 
     #[test]

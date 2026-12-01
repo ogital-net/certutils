@@ -1,12 +1,14 @@
-//! Interoperability tests using a non-production LibreSSL-generated chain.
+//! P-384 issuance and interoperability tests.
+//! The non-production LibreSSL fixture contains no private keys and needs no network.
 //! The named-curve P-256 leaf, P-384 intermediate, and P-384 root are signed
-//! with SHA-384. The fixture contains no private keys and needs no network.
+//! with SHA-384.
 
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use certutils::{
-    Certificate, CertificateVerifier, DnsName, Error, PublicKey, SignatureAlgorithm,
-    SubjectAltName, VerificationOptions, VerificationPurpose,
+    Certificate, CertificateProfile, CertificateVerifier, DistinguishedName, DnsName, Error,
+    PrivateKey, PublicKey, SignatureAlgorithm, SubjectAltName, Validity, VerificationOptions,
+    VerificationPurpose,
 };
 
 fn chain() -> [Certificate; 3] {
@@ -22,6 +24,61 @@ fn verification_options(leaf: &Certificate) -> VerificationOptions {
         .subject(SubjectAltName::Dns(
             DnsName::new("service.example.test").unwrap(),
         ))
+}
+
+#[test]
+fn issues_and_verifies_a_chain_with_a_generated_p384_root() {
+    let root_key = PrivateKey::generate_p384().unwrap();
+    let root_public = root_key.public_key().unwrap();
+    assert_eq!(root_key.algorithm(), SignatureAlgorithm::EcdsaP384Sha384);
+    assert_eq!(root_public.algorithm(), SignatureAlgorithm::EcdsaP384Sha384);
+    let imported_der = PrivateKey::from_pkcs8_der(&root_key.to_pkcs8_der().unwrap()).unwrap();
+    let imported_pem = PrivateKey::from_pkcs8_pem(&root_key.to_pkcs8_pem().unwrap()).unwrap();
+    for imported in [&imported_der, &imported_pem] {
+        assert_eq!(imported.algorithm(), SignatureAlgorithm::EcdsaP384Sha384);
+        assert_eq!(imported.public_key().unwrap(), root_public);
+    }
+    let root_key = imported_pem;
+
+    let not_before = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let validity = Validity::new(not_before, not_before + Duration::from_secs(3600)).unwrap();
+    let subject = |name| {
+        DistinguishedName::builder()
+            .common_name(name)
+            .build()
+            .unwrap()
+    };
+    let root = Certificate::builder(
+        subject("Root"),
+        validity,
+        CertificateProfile::CertificateAuthority {
+            path_length: Some(1),
+        },
+    )
+    .self_signed(&root_key)
+    .unwrap();
+    let intermediate_key = PrivateKey::generate().unwrap();
+    let intermediate = Certificate::builder(
+        subject("Issuing CA"),
+        validity,
+        CertificateProfile::CertificateAuthority {
+            path_length: Some(0),
+        },
+    )
+    .signed_by(&intermediate_key.public_key().unwrap(), &root, &root_key)
+    .unwrap();
+    let leaf = Certificate::builder(subject("Service"), validity, CertificateProfile::Server)
+        .dns_name(DnsName::new("service.example.test").unwrap())
+        .signed_by(
+            &PrivateKey::generate().unwrap().public_key().unwrap(),
+            &intermediate,
+            &intermediate_key,
+        )
+        .unwrap();
+
+    CertificateVerifier::new([root])
+        .verify(&leaf, &[intermediate], &verification_options(&leaf))
+        .unwrap();
 }
 
 #[test]

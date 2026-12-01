@@ -8,9 +8,7 @@ use crate::{ffi, Error, Result};
 pub enum SignatureAlgorithm {
     /// ECDSA over NIST P-256 with SHA-256.
     EcdsaP256Sha256,
-    /// ECDSA over NIST P-384 with SHA-384, supported for public keys and verification.
-    ///
-    /// P-384 private-key generation and import are not supported.
+    /// ECDSA over NIST P-384 with SHA-384.
     EcdsaP384Sha384,
     /// RSA PKCS#1 v1.5 with SHA-256.
     RsaPkcs1Sha256,
@@ -40,7 +38,7 @@ impl RsaKeySize {
 
 /// An opaque private key used to sign certificates and CSRs.
 ///
-/// Supported private keys use P-256 or RSA with unencrypted PKCS#8 encoding.
+/// Supported private keys use P-256, P-384, or RSA with unencrypted PKCS#8 encoding.
 /// Imported RSA keys must have a modulus of at least 2048 bits and use the
 /// public exponent 65537.
 pub struct PrivateKey {
@@ -49,12 +47,27 @@ pub struct PrivateKey {
 }
 
 impl PrivateKey {
-    /// Generates a new ECDSA P-256 private key using AWS-LC randomness.
+    /// Generates a private key using the default algorithm, ECDSA P-256.
     pub fn generate() -> Result<Self> {
+        Self::generate_p256()
+    }
+
+    /// Generates a new ECDSA P-256 private key using AWS-LC randomness.
+    pub fn generate_p256() -> Result<Self> {
         ffi::PrivateKey::generate_p256()
             .map(|inner| Self {
                 inner,
                 algorithm: SignatureAlgorithm::EcdsaP256Sha256,
+            })
+            .map_err(|error| map_key_error(error, "PKCS#8"))
+    }
+
+    /// Generates a new ECDSA P-384 private key using AWS-LC randomness.
+    pub fn generate_p384() -> Result<Self> {
+        ffi::PrivateKey::generate_p384()
+            .map(|inner| Self {
+                inner,
+                algorithm: SignatureAlgorithm::EcdsaP384Sha384,
             })
             .map_err(|error| map_key_error(error, "PKCS#8"))
     }
@@ -265,6 +278,10 @@ mod tests {
         for (key, algorithm) in [
             (
                 PrivateKey::generate().unwrap(),
+                SignatureAlgorithm::EcdsaP256Sha256,
+            ),
+            (
+                PrivateKey::generate_p256().unwrap(),
                 SignatureAlgorithm::EcdsaP256Sha256,
             ),
             (

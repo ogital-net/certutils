@@ -6,11 +6,15 @@
 
 High-level X.509 certificate utilities backed by AWS-LC.
 
-Certificates and requests are generated with ECDSA P-256 or RSA keys using
-SHA-256 signatures. When reading, the crate additionally accepts SHA-384
-signatures and P-384 public keys so that chains through P-384 certificate
-authorities can be parsed and verified. Private-key generation and import
-remain limited to P-256 and supported RSA keys.
+Certificates and requests use SHA-256 signatures with P-256 and RSA signing
+keys, and SHA-384 signatures with P-384 signing keys. All three key types
+support generation and unencrypted PKCS#8 import and export. When reading,
+the crate accepts ECDSA and RSA PKCS#1 v1.5 signatures with SHA-256 or SHA-384.
+
+`PrivateKey::generate()` and `CertificateBuilder::generate_self_signed()`
+default to P-256. To create a P-384 root CA, generate the key with
+`PrivateKey::generate_p384()` and pass it to `CertificateBuilder::self_signed()`
+with a `CertificateProfile::CertificateAuthority` profile.
 
 ## Minimum supported Rust version
 

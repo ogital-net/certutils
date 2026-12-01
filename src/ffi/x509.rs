@@ -5,21 +5,22 @@ use aws_lc_sys::{
     d2i_X509, d2i_X509_REQ, i2d_X509, i2d_X509_REQ, ASN1_BIT_STRING_new, ASN1_BIT_STRING_set_bit,
     ASN1_INTEGER_new, ASN1_INTEGER_set_uint64, ASN1_INTEGER_to_BN, ASN1_TIME_new,
     ASN1_TIME_set_posix, ASN1_TIME_to_posix, BASIC_CONSTRAINTS_new, BN_bin2bn, BN_bn2bin,
-    BN_is_negative, BN_num_bytes, BN_to_ASN1_INTEGER, EVP_sha256, EXTENDED_KEY_USAGE_new,
-    NID_basic_constraints, NID_client_auth, NID_ecdsa_with_SHA256, NID_ecdsa_with_SHA384,
-    NID_ext_key_usage, NID_ext_req, NID_key_usage, NID_ms_ext_req, NID_server_auth,
-    NID_sha256WithRSAEncryption, NID_sha384WithRSAEncryption, NID_subject_alt_name, OBJ_nid2obj,
-    OBJ_obj2nid, OPENSSL_sk_new_null, OPENSSL_sk_push, PEM_write_bio_X509, PEM_write_bio_X509_REQ,
-    RAND_bytes, X509V3_EXT_i2d, X509V3_get_d2i, X509_ALGOR_get0, X509_NAME_entry_count,
-    X509_REQ_add_extensions, X509_REQ_get0_signature, X509_REQ_get_attr_by_NID,
-    X509_REQ_get_extensions, X509_REQ_get_pubkey, X509_REQ_get_subject_name, X509_REQ_new,
-    X509_REQ_set_pubkey, X509_REQ_set_subject_name, X509_REQ_set_version, X509_REQ_sign,
-    X509_REQ_verify, X509_add_ext, X509_check_ca, X509_get0_notAfter, X509_get0_notBefore,
-    X509_get0_serialNumber, X509_get0_signature, X509_get0_tbs_sigalg, X509_get_ext_d2i,
-    X509_get_issuer_name, X509_get_key_usage, X509_get_pathlen, X509_get_pubkey,
-    X509_get_subject_name, X509_new, X509_set1_notAfter, X509_set1_notBefore, X509_set_issuer_name,
-    X509_set_pubkey, X509_set_serialNumber, X509_set_subject_name, X509_set_version, X509_sign,
-    X509_verify, X509v3_KU_KEY_CERT_SIGN, OPENSSL_STACK, V_ASN1_NULL, V_ASN1_UNDEF,
+    BN_is_negative, BN_num_bytes, BN_to_ASN1_INTEGER, EVP_sha256, EVP_sha384,
+    EXTENDED_KEY_USAGE_new, NID_basic_constraints, NID_client_auth, NID_ecdsa_with_SHA256,
+    NID_ecdsa_with_SHA384, NID_ext_key_usage, NID_ext_req, NID_key_usage, NID_ms_ext_req,
+    NID_server_auth, NID_sha256WithRSAEncryption, NID_sha384WithRSAEncryption,
+    NID_subject_alt_name, OBJ_nid2obj, OBJ_obj2nid, OPENSSL_sk_new_null, OPENSSL_sk_push,
+    PEM_write_bio_X509, PEM_write_bio_X509_REQ, RAND_bytes, X509V3_EXT_i2d, X509V3_get_d2i,
+    X509_ALGOR_get0, X509_NAME_entry_count, X509_REQ_add_extensions, X509_REQ_get0_signature,
+    X509_REQ_get_attr_by_NID, X509_REQ_get_extensions, X509_REQ_get_pubkey,
+    X509_REQ_get_subject_name, X509_REQ_new, X509_REQ_set_pubkey, X509_REQ_set_subject_name,
+    X509_REQ_set_version, X509_REQ_sign, X509_REQ_verify, X509_add_ext, X509_check_ca,
+    X509_get0_notAfter, X509_get0_notBefore, X509_get0_serialNumber, X509_get0_signature,
+    X509_get0_tbs_sigalg, X509_get_ext_d2i, X509_get_issuer_name, X509_get_key_usage,
+    X509_get_pathlen, X509_get_pubkey, X509_get_subject_name, X509_new, X509_set1_notAfter,
+    X509_set1_notBefore, X509_set_issuer_name, X509_set_pubkey, X509_set_serialNumber,
+    X509_set_subject_name, X509_set_version, X509_sign, X509_verify, X509v3_KU_KEY_CERT_SIGN,
+    OPENSSL_STACK, V_ASN1_NULL, V_ASN1_UNDEF,
 };
 
 use super::der;
@@ -29,7 +30,7 @@ use super::owned::{
     DistinguishedName, ExtendedKeyUsage, Extension, PrivateKey, PublicKey, Stack,
 };
 use super::pem;
-use super::{Error, ErrorQueueGuard, Result};
+use super::{Error, ErrorQueueGuard, KeyAlgorithm, Result};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CertificateProfile {
@@ -176,7 +177,7 @@ impl Certificate {
     }
 
     pub(crate) fn self_signed(params: CertificateParams<'_>, key: &PrivateKey) -> Result<Self> {
-        build_certificate(params, key.as_ptr(), params.subject.as_ptr(), key.as_ptr())
+        build_certificate(params, key.as_ptr(), params.subject.as_ptr(), key)
     }
 
     pub(crate) fn signed_by(
@@ -197,12 +198,7 @@ impl Certificate {
         if issuer_name.is_null() {
             return Err(Error::InvalidEncoding);
         }
-        build_certificate(
-            params,
-            subject_key.as_ptr(),
-            issuer_name,
-            issuer_key.as_ptr(),
-        )
+        build_certificate(params, subject_key.as_ptr(), issuer_name, issuer_key)
     }
 
     pub(crate) fn can_issue(&self, subordinate_ca: bool) -> bool {
@@ -385,13 +381,20 @@ impl CertificateRequest {
             }
         }
 
-        // SAFETY: The request and private key are live, and EVP_sha256 returns
-        // a process-lifetime digest descriptor.
-        if unsafe { X509_REQ_sign(request.as_ptr(), key.as_ptr(), EVP_sha256()) } <= 0 {
+        let digest = signing_digest(key)?;
+        // SAFETY: The request and key are live, and the digest is process-lifetime.
+        if unsafe { X509_REQ_sign(request.as_ptr(), key.as_ptr(), digest) } <= 0 {
             return Err(Error::Crypto);
         }
         request.verify_signature()?;
         Ok(request)
+    }
+}
+
+fn signing_digest(key: &PrivateKey) -> Result<*const aws_lc_sys::EVP_MD> {
+    match key.algorithm()? {
+        KeyAlgorithm::EcdsaP384Sha384 => Ok(unsafe { EVP_sha384() }),
+        KeyAlgorithm::EcdsaP256Sha256 | KeyAlgorithm::RsaPkcs1Sha256 => Ok(unsafe { EVP_sha256() }),
     }
 }
 
@@ -411,7 +414,6 @@ fn validate_signature_algorithm(algorithm: *const aws_lc_sys::X509_ALGOR) -> Res
     let nid = unsafe { OBJ_obj2nid(object) };
     // Accepted when reading certificates and CSRs. ECDSA carries no algorithm
     // parameters; RSA PKCS#1 v1.5 requires explicit NULL parameters.
-    // Generation is pinned to SHA-256 in `X509_sign` and `X509_REQ_sign`.
     let supported = ((nid == NID_ecdsa_with_SHA256 || nid == NID_ecdsa_with_SHA384)
         && parameter_type == V_ASN1_UNDEF)
         || ((nid == NID_sha256WithRSAEncryption || nid == NID_sha384WithRSAEncryption)
@@ -456,7 +458,7 @@ fn build_certificate(
     params: CertificateParams<'_>,
     subject_key: *mut aws_lc_sys::EVP_PKEY,
     issuer_name: *mut aws_lc_sys::X509_NAME,
-    issuer_key: *mut aws_lc_sys::EVP_PKEY,
+    issuer_key: &PrivateKey,
 ) -> Result<Certificate> {
     let _errors = ErrorQueueGuard::new();
     if params.not_before > params.not_after {
@@ -501,9 +503,9 @@ fn build_certificate(
         }
     }
 
-    // SAFETY: The certificate and issuer key remain live, and EVP_sha256
-    // returns a process-lifetime digest descriptor.
-    if unsafe { X509_sign(certificate.as_ptr(), issuer_key, EVP_sha256()) } <= 0 {
+    let digest = signing_digest(issuer_key)?;
+    // SAFETY: The certificate and key are live, and the digest is process-lifetime.
+    if unsafe { X509_sign(certificate.as_ptr(), issuer_key.as_ptr(), digest) } <= 0 {
         return Err(Error::Crypto);
     }
     Ok(certificate)
@@ -1042,6 +1044,49 @@ mod tests {
             CertificateRequest::from_der(b"not DER"),
             Err(Error::InvalidEncoding)
         ));
+    }
+
+    #[test]
+    fn p384_signer_uses_sha384() {
+        let root_key = PrivateKey::generate_p384().unwrap();
+        let subject = DistinguishedName::new([(NameAttribute::Common, "P-384 Root")]).unwrap();
+        let root = Certificate::self_signed(
+            CertificateParams {
+                subject: &subject,
+                not_before: 1_700_000_000,
+                not_after: 1_800_000_000,
+                serial_number: Some(&[1]),
+                subject_alt_names: &[],
+                profile: CertificateProfile::CertificateAuthority {
+                    path_length: Some(1),
+                },
+            },
+            &root_key,
+        )
+        .unwrap();
+        let intermediate = test_issued_certificate(
+            &root,
+            &root_key,
+            &PrivateKey::generate_p256().unwrap(),
+            CertificateProfile::CertificateAuthority {
+                path_length: Some(0),
+            },
+            &[],
+        );
+        let request = CertificateRequest::build(&subject, &[], &root_key).unwrap();
+
+        let public_key = root_key.public_key().unwrap();
+        for certificate in [&root, &intermediate] {
+            assert_eq!(
+                unsafe { aws_lc_sys::X509_get_signature_nid(certificate.as_ptr()) },
+                super::NID_ecdsa_with_SHA384
+            );
+            certificate.verify_signature(&public_key).unwrap();
+        }
+        assert_eq!(
+            unsafe { aws_lc_sys::X509_REQ_get_signature_nid(request.as_ptr()) },
+            super::NID_ecdsa_with_SHA384
+        );
     }
 
     #[test]
