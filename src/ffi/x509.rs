@@ -26,8 +26,9 @@ use aws_lc_sys::{
 use super::der;
 use super::name::{read_name, NameEntry, SubjectAlternativeName};
 use super::owned::{
-    Asn1Integer, Asn1Time, BasicConstraints, BigNumber, BitString, Certificate, CertificateRequest,
-    DistinguishedName, ExtendedKeyUsage, Extension, PrivateKey, PublicKey, Stack,
+    Asn1Integer, Asn1String, Asn1Time, BasicConstraints, BigNumber, BitString, Certificate,
+    CertificateRequest, DistinguishedName, ExtendedKeyUsage, Extension, Owned, PrivateKey,
+    PublicKey, Stack,
 };
 use super::pem;
 use super::{Error, ErrorQueueGuard, KeyAlgorithm, Result};
@@ -182,7 +183,7 @@ impl Certificate {
     }
 
     pub(crate) fn self_signed(params: CertificateParams<'_>, key: &PrivateKey) -> Result<Self> {
-        build_certificate(params, key.as_ptr(), params.subject.as_ptr(), key)
+        build_certificate(params, key.as_ptr(), None, key)
     }
 
     pub(crate) fn signed_by(
@@ -198,12 +199,7 @@ impl Certificate {
         if !issuer.can_issue(subordinate_ca) {
             return Err(Error::InvalidEncoding);
         }
-        // SAFETY: `issuer` remains live and owns the returned borrowed name.
-        let issuer_name = unsafe { X509_get_subject_name(issuer.as_ptr()) };
-        if issuer_name.is_null() {
-            return Err(Error::InvalidEncoding);
-        }
-        build_certificate(params, subject_key.as_ptr(), issuer_name, issuer_key)
+        build_certificate(params, subject_key.as_ptr(), Some(issuer), issuer_key)
     }
 
     pub(crate) fn can_issue(&self, subordinate_ca: bool) -> bool {
@@ -473,7 +469,7 @@ fn read_time(time: *const aws_lc_sys::ASN1_TIME) -> Result<i64> {
 fn build_certificate(
     params: CertificateParams<'_>,
     subject_key: *mut aws_lc_sys::EVP_PKEY,
-    issuer_name: *mut aws_lc_sys::X509_NAME,
+    issuer: Option<&Certificate>,
     issuer_key: &PrivateKey,
 ) -> Result<Certificate> {
     let _errors = ErrorQueueGuard::new();
@@ -497,6 +493,14 @@ fn build_certificate(
     };
     let not_before = asn1_time(params.not_before)?;
     let not_after = asn1_time(params.not_after)?;
+    let issuer_name = match issuer {
+        // SAFETY: The issuer remains live and owns the returned name.
+        Some(issuer) => unsafe { X509_get_subject_name(issuer.as_ptr()) },
+        None => params.subject.as_ptr(),
+    };
+    if issuer_name.is_null() {
+        return Err(Error::InvalidEncoding);
+    }
 
     // SAFETY: All inputs remain live. AWS-LC copies the serial, names, times,
     // and public key into the certificate.
@@ -511,8 +515,18 @@ fn build_certificate(
         return Err(Error::Crypto);
     }
 
-    for extension in profile_extensions(params.profile, params.subject_alt_names, subject_is_empty)?
-    {
+    let mut extensions =
+        profile_extensions(params.profile, params.subject_alt_names, subject_is_empty)?;
+    let subject_key_id = public_key_identifier(&certificate)?;
+    extensions.push(extension_from_typed(
+        aws_lc_sys::NID_subject_key_identifier,
+        false,
+        subject_key_id.as_ptr().cast(),
+    )?);
+    if let Some(issuer) = issuer {
+        extensions.push(authority_key_identifier(issuer)?);
+    }
+    for extension in extensions {
         // SAFETY: Both values remain live and AWS-LC copies the extension.
         if unsafe { X509_add_ext(certificate.as_ptr(), extension.as_ptr(), -1) } != 1 {
             return Err(Error::Crypto);
@@ -525,6 +539,58 @@ fn build_certificate(
         return Err(Error::Crypto);
     }
     Ok(certificate)
+}
+
+fn public_key_identifier(certificate: &Certificate) -> Result<Asn1String> {
+    let mut hash = [0; 20];
+    let mut length = 0;
+    // SAFETY: The certificate is live and `hash` can hold the SHA-1 digest.
+    if unsafe {
+        aws_lc_sys::X509_pubkey_digest(
+            certificate.as_ptr(),
+            aws_lc_sys::EVP_sha1(),
+            hash.as_mut_ptr(),
+            &mut length,
+        )
+    } != 1
+        || usize::try_from(length).ok() != Some(hash.len())
+    {
+        return Err(Error::Crypto);
+    }
+    let identifier = unsafe { Asn1String::from_raw(aws_lc_sys::ASN1_OCTET_STRING_new()) }?;
+    if unsafe {
+        aws_lc_sys::ASN1_OCTET_STRING_set(
+            identifier.as_ptr(),
+            hash.as_ptr(),
+            aws_lc_sys::SHA_DIGEST_LENGTH,
+        )
+    } != 1
+    {
+        return Err(Error::Crypto);
+    }
+    Ok(identifier)
+}
+
+fn authority_key_identifier(issuer: &Certificate) -> Result<Extension> {
+    let issuer_id = unsafe { aws_lc_sys::X509_get0_subject_key_id(issuer.as_ptr()) };
+    let key_id = if issuer_id.is_null() {
+        public_key_identifier(issuer)?
+    } else {
+        unsafe { Asn1String::from_raw(aws_lc_sys::ASN1_STRING_dup(issuer_id)) }?
+    };
+    let authority = unsafe {
+        Owned::from_raw(
+            aws_lc_sys::AUTHORITY_KEYID_new(),
+            aws_lc_sys::AUTHORITY_KEYID_free,
+        )
+    }?;
+    unsafe { (*authority.as_ptr()).keyid = key_id.as_ptr() };
+    std::mem::forget(key_id);
+    extension_from_typed(
+        aws_lc_sys::NID_authority_key_identifier,
+        false,
+        authority.as_ptr().cast(),
+    )
 }
 
 fn profile_extensions(
@@ -843,6 +909,65 @@ mod tests {
                 )
             } > 0
         );
+    }
+
+    #[test]
+    fn issued_authority_identifier_uses_the_issuers_identifier() {
+        use aws_lc_sys::{
+            ASN1_OCTET_STRING_new, ASN1_STRING_cmp, ASN1_STRING_set, NID_subject_key_identifier,
+            X509_get0_authority_key_id, X509_get0_subject_key_id,
+        };
+
+        let leaf_key = PrivateKey::generate_p256().unwrap();
+        for (replace, custom_id) in [(false, None), (true, None), (true, Some(b"custom"))] {
+            let (issuer, issuer_key) = test_authority();
+            if replace {
+                let extension = custom_id.map(|bytes| {
+                    let identifier =
+                        unsafe { super::Asn1String::from_raw(ASN1_OCTET_STRING_new()) }.unwrap();
+                    assert_eq!(
+                        unsafe {
+                            ASN1_STRING_set(
+                                identifier.as_ptr(),
+                                bytes.as_ptr().cast(),
+                                bytes.len().try_into().unwrap(),
+                            )
+                        },
+                        1
+                    );
+                    super::extension_from_typed(
+                        NID_subject_key_identifier,
+                        false,
+                        identifier.as_ptr().cast(),
+                    )
+                    .unwrap()
+                });
+                replace_test_extension(&issuer, &issuer_key, NID_subject_key_identifier, extension);
+            }
+            let issuer = Certificate::from_der(&issuer.to_der().unwrap()).unwrap();
+            assert!(unsafe { X509_get0_authority_key_id(issuer.as_ptr()) }.is_null());
+            let issuer_id = unsafe { X509_get0_subject_key_id(issuer.as_ptr()) };
+            assert_eq!(issuer_id.is_null(), replace && custom_id.is_none());
+            let computed_id = super::public_key_identifier(&issuer).unwrap();
+            let expected_id = if issuer_id.is_null() {
+                computed_id.as_ptr().cast_const()
+            } else {
+                issuer_id
+            };
+
+            let leaf = test_issued_certificate(
+                &issuer,
+                &issuer_key,
+                &leaf_key,
+                CertificateProfile::Server,
+                &[],
+            );
+            let leaf = Certificate::from_der(&leaf.to_der().unwrap()).unwrap();
+            assert!(!unsafe { X509_get0_subject_key_id(leaf.as_ptr()) }.is_null());
+            let actual_id = unsafe { X509_get0_authority_key_id(leaf.as_ptr()) };
+            assert!(!actual_id.is_null());
+            assert_eq!(unsafe { ASN1_STRING_cmp(actual_id, expected_id) }, 0);
+        }
     }
 
     #[test]

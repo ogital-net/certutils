@@ -87,6 +87,32 @@ fn main() -> certutils::Result<()> {
 }
 ```
 
+## Multi-tier private CA
+
+Run `cargo run --example private_ca` to create a P-384 root, a P-384 issuing CA,
+and a P-256 workload certificate. The root permits one intermediate tier; the
+issuing CA cannot issue further CAs. Both issuance steps parse signed PEM CSRs,
+but the issuer chooses the subject, SANs, validity, and profile rather than
+copying the request's extensions. New certificates include subject key
+identifiers, and CA-issued certificates also include authority key identifiers.
+
+The example verifies the workload certificate for TLS server and client use and
+writes only public PEMs to stdout, in leaf, issuing CA, root order. For TLS,
+serve the leaf and issuing CA and distribute the root separately as a trust
+anchor. The example runs in memory in one process; in production keep the root
+key offline, keep private keys with their owners, and transfer only CSRs and
+public certificates between roles.
+
+The API supports this fixed hierarchy, but callers still enforce issuance
+policy. `signed_by` checks issuer capability and key matching. It does not
+enforce issuer validity or ensure the child's validity fits within the issuer's.
+Issuance takes an approved template and the CSR public key separately. CSR
+inspection does not expose requested CA constraints or key usages, and there
+is no helper that binds a verified CSR to an approved issuance template.
+
+A configured chain can be serialized as PEM. Verification does not return the
+selected chain, and the library does not publish or check CRLs or OCSP.
+
 ## RSA key generation
 
 Generated RSA keys use PKCS#1 v1.5 signatures with SHA-256.
