@@ -51,7 +51,8 @@ fn main() -> certutils::Result<()> {
         .subject(subject("Example Issuing CA")?)
         .certificate_authority(Some(0))
         .build(&issuer_key)?;
-    let (root_cert, issuer_cert) = sign_issuing_ca(&issuer_csr.to_pem()?, root_validity, issuer_validity)?;
+    let (root_cert, issuer_cert) =
+        sign_issuing_ca(&issuer_csr.to_pem()?, root_validity, issuer_validity)?;
 
     let service_key = PrivateKey::generate_p256()?;
     let service_csr = CertificateSigningRequest::builder()
