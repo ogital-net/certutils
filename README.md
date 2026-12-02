@@ -19,7 +19,7 @@ with a `CertificateProfile::CertificateAuthority` profile.
 ## Minimum supported Rust version
 
 The core crate supports Rust 1.71 and newer. The optional `jose4rs` feature
-currently requires Rust 1.88, matching `jose4rs` 0.7.
+currently requires Rust 1.88, matching `jose4rs`.
 
 ## Verification policy
 

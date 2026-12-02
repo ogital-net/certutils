@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "certutils"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "aws-lc-sys",
  "jose4rs",
