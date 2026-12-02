@@ -50,6 +50,11 @@ pub(crate) struct CertificateParams<'a> {
     pub(crate) profile: CertificateProfile,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CaRequest {
+    pub(crate) path_length: Option<u8>,
+}
+
 impl Certificate {
     pub(crate) fn from_der(input: &[u8]) -> Result<Self> {
         let _errors = ErrorQueueGuard::new();
@@ -348,6 +353,7 @@ impl CertificateRequest {
     pub(crate) fn build(
         subject: &DistinguishedName,
         subject_alt_names: &[SubjectAlternativeName],
+        ca_request: Option<CaRequest>,
         key: &PrivateKey,
     ) -> Result<Self> {
         let _errors = ErrorQueueGuard::new();
@@ -362,10 +368,20 @@ impl CertificateRequest {
             return Err(Error::Crypto);
         }
 
-        if !subject_alt_names.is_empty() {
-            let names = super::owned::GeneralNames::new(subject_alt_names)?;
+        if !subject_alt_names.is_empty() || ca_request.is_some() {
             let extensions = ExtensionStack::new()?;
-            extensions.push(names.to_extension(false)?)?;
+            if let Some(ca_request) = ca_request {
+                extensions.push(Extension::basic_constraints(
+                    true,
+                    ca_request.path_length,
+                    true,
+                )?)?;
+                extensions.push(Extension::key_usage(&[5])?)?;
+            }
+            if !subject_alt_names.is_empty() {
+                let names = super::owned::GeneralNames::new(subject_alt_names)?;
+                extensions.push(names.to_extension(false)?)?;
+            }
             // SAFETY: Both values remain live. AWS-LC copies the extensions
             // into the request attribute.
             if unsafe {
@@ -1073,7 +1089,7 @@ mod tests {
             },
             &[],
         );
-        let request = CertificateRequest::build(&subject, &[], &root_key).unwrap();
+        let request = CertificateRequest::build(&subject, &[], None, &root_key).unwrap();
 
         let public_key = root_key.public_key().unwrap();
         for certificate in [&root, &intermediate] {
@@ -1097,7 +1113,7 @@ mod tests {
             PrivateKey::generate_p256().unwrap(),
             PrivateKey::generate_rsa(2048).unwrap(),
         ] {
-            let request = CertificateRequest::build(&subject, &[], &key).unwrap();
+            let request = CertificateRequest::build(&subject, &[], None, &key).unwrap();
             let certificate = self_signed_certificate(&subject, &key);
             // SAFETY: The request, certificate, and key are live test-owned
             // objects. AWS-LC supplies the process-lifetime SHA-384 descriptor.
@@ -1148,7 +1164,7 @@ mod tests {
             PrivateKey::generate_p256().unwrap(),
             PrivateKey::generate_rsa(2048).unwrap(),
         ] {
-            let request = CertificateRequest::build(&subject, &[], &key).unwrap();
+            let request = CertificateRequest::build(&subject, &[], None, &key).unwrap();
             let certificate = self_signed_certificate(&subject, &key);
             let public_key = key.public_key().unwrap();
             // SAFETY: Test-owned objects are live; signing and direct AWS-LC
@@ -1287,7 +1303,7 @@ mod tests {
             .expect("name construction should succeed");
         let names = [SubjectAlternativeName::Dns("localhost".to_owned())];
 
-        let request = CertificateRequest::build(&subject, &names, &key)
+        let request = CertificateRequest::build(&subject, &names, None, &key)
             .expect("request construction should succeed");
         request
             .verify_signature()
@@ -1307,6 +1323,74 @@ mod tests {
                 .expect("request SANs should parse"),
             names
         );
+    }
+
+    #[test]
+    fn encodes_requested_ca_extensions() {
+        use aws_lc_sys::{
+            ASN1_BIT_STRING_get_bit, ASN1_INTEGER_get_uint64, X509V3_get_d2i,
+            X509_REQ_get_extensions,
+        };
+
+        let key = crate::PrivateKey::generate().unwrap();
+        let subject = crate::DistinguishedName::builder()
+            .common_name("Issuing CA")
+            .build()
+            .unwrap();
+        for (request_ca, path_length, has_san) in [
+            (false, None, true),
+            (true, None, true),
+            (true, Some(0), false),
+            (true, Some(2), true),
+        ] {
+            let mut builder = crate::CertificateSigningRequest::builder().subject(subject.clone());
+            let mut expected_sans = Vec::new();
+            if has_san {
+                let dns_name = crate::DnsName::new("ca.example.test").unwrap();
+                expected_sans.push(SubjectAlternativeName::Dns(dns_name.as_str().to_owned()));
+                builder = builder.dns_name(dns_name);
+            }
+            let builder = if request_ca {
+                builder.certificate_authority(path_length)
+            } else {
+                builder
+            };
+            let request = builder.build(&key).unwrap();
+            let request = CertificateRequest::from_der(request.as_der()).unwrap();
+            request.verify_signature().unwrap();
+            assert_eq!(request.subject_alt_names().unwrap(), expected_sans);
+
+            let raw = unsafe { X509_REQ_get_extensions(request.as_ptr()) };
+            let _extensions: super::Stack<aws_lc_sys::X509_EXTENSION> =
+                unsafe { super::Stack::from_raw(raw.cast(), super::free_extension) }.unwrap();
+            let get_extension =
+                |nid| unsafe { X509V3_get_d2i(raw, nid, ptr::null_mut(), ptr::null_mut()) };
+            let constraints = unsafe {
+                super::BasicConstraints::from_raw(
+                    get_extension(super::NID_basic_constraints).cast(),
+                )
+            };
+            let usage =
+                unsafe { super::BitString::from_raw(get_extension(super::NID_key_usage).cast()) };
+            if request_ca {
+                let constraints = constraints.unwrap();
+                let usage = usage.unwrap();
+                assert_ne!(unsafe { (*constraints.as_ptr()).ca }, 0);
+                let path = unsafe { (*constraints.as_ptr()).pathlen };
+                if let Some(expected) = path_length {
+                    assert!(!path.is_null());
+                    let mut actual = 0;
+                    assert_eq!(unsafe { ASN1_INTEGER_get_uint64(&mut actual, path) }, 1);
+                    assert_eq!(actual, u64::from(expected));
+                } else {
+                    assert!(path.is_null());
+                }
+                assert_eq!(unsafe { ASN1_BIT_STRING_get_bit(usage.as_ptr(), 5) }, 1);
+            } else {
+                assert!(constraints.is_err());
+                assert!(usage.is_err());
+            }
+        }
     }
 
     #[test]

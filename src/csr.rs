@@ -129,11 +129,12 @@ impl CertificateSigningRequestDetails {
     }
 }
 
-/// Builds a PKCS#10 request with a supported key and SHA-256 signature.
+/// Builds a PKCS#10 request signed with a supported private key.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CertificateSigningRequestBuilder {
     subject: Option<DistinguishedName>,
     subject_alt_names: Vec<SubjectAltName>,
+    ca_request: Option<ffi::x509::CaRequest>,
 }
 
 impl CertificateSigningRequestBuilder {
@@ -162,6 +163,16 @@ impl CertificateSigningRequestBuilder {
         self.subject_alt_name(SubjectAltName::Ip(address))
     }
 
+    /// Requests `CA:TRUE` and `keyCertSign` in the certificate's extensions.
+    ///
+    /// Pass `None` to omit `pathLenConstraint`, or `Some(0)` to request a CA
+    /// that cannot have subordinate non-self-issued CAs below it in a valid path.
+    /// The issuer decides whether to grant these extensions.
+    pub fn certificate_authority(mut self, path_length: Option<u8>) -> Self {
+        self.ca_request = Some(ffi::x509::CaRequest { path_length });
+        self
+    }
+
     /// Validates, signs, and encodes the request.
     pub fn build(self, key: &PrivateKey) -> Result<CertificateSigningRequest> {
         let subject = self.subject.unwrap_or_else(DistinguishedName::empty);
@@ -171,9 +182,13 @@ impl CertificateSigningRequestBuilder {
             .iter()
             .map(SubjectAltName::to_ffi)
             .collect();
-        let request =
-            ffi::CertificateRequest::build(&ffi_subject, &subject_alt_names, key.as_ffi())
-                .map_err(map_csr_error)?;
+        let request = ffi::CertificateRequest::build(
+            &ffi_subject,
+            &subject_alt_names,
+            self.ca_request,
+            key.as_ffi(),
+        )
+        .map_err(map_csr_error)?;
         let der = request.to_der().map_err(map_csr_error)?;
         Ok(CertificateSigningRequest { der })
     }

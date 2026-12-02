@@ -327,7 +327,7 @@ mod tests {
         certificate
             .verify_signature(&key.public_key().unwrap())
             .unwrap();
-        let request = ffi::CertificateRequest::build(&subject, &[], key.as_ffi()).unwrap();
+        let request = ffi::CertificateRequest::build(&subject, &[], None, key.as_ffi()).unwrap();
         let request = CertificateSigningRequest::from_der(&request.to_der().unwrap()).unwrap();
         for result in [
             certificate.subject().map(|_| ()),
