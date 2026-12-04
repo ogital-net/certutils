@@ -239,7 +239,7 @@ mod tests {
 
     #[test]
     fn rejects_trailing_der_in_all_pem_imports() {
-        let key = PrivateKey::generate().unwrap();
+        let key = PrivateKey::generate_p256().unwrap();
         let certificate = Certificate::builder(
             DistinguishedName::builder()
                 .common_name("PEM test")

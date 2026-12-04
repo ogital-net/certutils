@@ -2,7 +2,8 @@ use std::net::IpAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{
-    ffi, DistinguishedName, DnsName, Error, PrivateKey, PublicKey, Result, SubjectAltName,
+    ffi, DistinguishedName, DnsName, Error, PrivateKey, PublicKey, Result, RsaSignatureHash,
+    SubjectAltName,
 };
 
 /// The validity interval of an X.509 certificate.
@@ -102,33 +103,6 @@ pub struct Certificate {
     der: Vec<u8>,
 }
 
-/// A generated self-signed certificate and its private key.
-///
-/// This bundle is intended for ephemeral development identities. Persisted or
-/// externally managed keys should use [`CertificateBuilder::self_signed`].
-#[derive(Debug)]
-pub struct SelfSignedCertificate {
-    certificate: Certificate,
-    private_key: PrivateKey,
-}
-
-impl SelfSignedCertificate {
-    /// Borrows the generated certificate.
-    pub fn certificate(&self) -> &Certificate {
-        &self.certificate
-    }
-
-    /// Borrows the generated private key.
-    pub fn private_key(&self) -> &PrivateKey {
-        &self.private_key
-    }
-
-    /// Separates the bundle into its certificate and private key.
-    pub fn into_parts(self) -> (Certificate, PrivateKey) {
-        (self.certificate, self.private_key)
-    }
-}
-
 impl Certificate {
     /// Starts a certificate builder with required fields.
     pub fn builder(
@@ -141,10 +115,11 @@ impl Certificate {
 
     /// Parses and validates a DER-encoded certificate.
     ///
-    /// Signature algorithms must be ECDSA with SHA-256 or SHA-384, or RSA
-    /// PKCS#1 v1.5 with SHA-256 or SHA-384. The public key must satisfy the
-    /// requirements of [`PublicKey::from_spki_der`]. Distinguished names and
-    /// subject alternative names are validated when read.
+    /// Accepts ECDSA with SHA-256, SHA-384, or SHA-512 and RSA PKCS#1 v1.5 with
+    /// SHA-256 or SHA-384. The `pq` feature also accepts pure ML-DSA-44,
+    /// ML-DSA-65, and ML-DSA-87 signatures.
+    /// The public key must satisfy the requirements of [`PublicKey::from_spki_der`].
+    /// Distinguished names and subject alternative names are validated when read.
     pub fn from_der(der: &[u8]) -> Result<Self> {
         let certificate = parse_certificate(der)?;
         let der = certificate.to_der().map_err(map_certificate_error)?;
@@ -343,6 +318,7 @@ pub struct CertificateBuilder {
     validity: Validity,
     profile: CertificateProfile,
     serial_number: Option<SerialNumber>,
+    rsa_signature_hash: Option<RsaSignatureHash>,
     subject_alt_names: Vec<SubjectAltName>,
 }
 
@@ -358,6 +334,7 @@ impl CertificateBuilder {
             validity,
             profile,
             serial_number: None,
+            rsa_signature_hash: None,
             subject_alt_names: Vec::new(),
         }
     }
@@ -365,6 +342,14 @@ impl CertificateBuilder {
     /// Uses a caller-provided serial number instead of generating one.
     pub fn serial_number(mut self, serial_number: SerialNumber) -> Self {
         self.serial_number = Some(serial_number);
+        self
+    }
+
+    /// Selects the PKCS#1 v1.5 signature hash for an RSA signing key.
+    ///
+    /// Required for an RSA self-signing or issuer key. Omit for non-RSA signers.
+    pub fn rsa_signature_hash(mut self, hash: RsaSignatureHash) -> Self {
+        self.rsa_signature_hash = Some(hash);
         self
     }
 
@@ -382,16 +367,6 @@ impl CertificateBuilder {
     /// Appends an IP address subject alternative name.
     pub fn ip_address(self, address: IpAddr) -> Self {
         self.subject_alt_name(SubjectAltName::Ip(address))
-    }
-
-    /// Generates a private key and issues a self-signed certificate with it.
-    pub fn generate_self_signed(self) -> Result<SelfSignedCertificate> {
-        let private_key = PrivateKey::generate()?;
-        let certificate = self.self_signed(&private_key)?;
-        Ok(SelfSignedCertificate {
-            certificate,
-            private_key,
-        })
     }
 
     /// Issues a self-signed certificate using a caller-provided private key.
@@ -477,6 +452,7 @@ impl CertificateBuilder {
         }
         Ok(ffi::x509::CertificateParams {
             subject,
+            rsa_signature_hash: self.rsa_signature_hash,
             not_before: system_time_to_timestamp(self.validity.not_before)?,
             not_after: system_time_to_timestamp(self.validity.not_after)?,
             serial_number: self.serial_number.as_ref().map(SerialNumber::as_bytes),
@@ -527,6 +503,7 @@ fn map_certificate_error(error: ffi::Error) -> Error {
         ffi::Error::UnsupportedAlgorithm => Error::Unsupported {
             feature: "signature algorithm",
         },
+        ffi::Error::InvalidRsaSignatureHash(reason) => invalid_input("RSA signature hash", reason),
         ffi::Error::UnsupportedNameAttribute => Error::Unsupported {
             feature: "distinguished-name attribute",
         },
@@ -584,7 +561,7 @@ mod tests {
     use super::{Certificate, CertificateProfile, SerialNumber, Validity};
     use crate::{
         CertificateVerifier, DistinguishedName, DnsName, Error, PrivateKey, RsaKeySize,
-        SubjectAltName, VerificationOptions, VerificationPurpose,
+        RsaSignatureHash, SubjectAltName, VerificationOptions, VerificationPurpose,
     };
 
     // Test-only CA generated with LibreSSL, an independent implementation.
@@ -650,7 +627,7 @@ QApAsxn68lJrkUzlT3ewD6tTkBLiWRCJBtfj+eniupX3BLL49h6PSFLJ\n\
                 })
             ));
         }
-        let key = PrivateKey::generate().unwrap();
+        let key = PrivateKey::generate_p256().unwrap();
         let builder = Certificate::builder(
             DistinguishedName::builder()
                 .common_name("Serial test")
@@ -684,22 +661,23 @@ QApAsxn68lJrkUzlT3ewD6tTkBLiWRCJBtfj+eniupX3BLL49h6PSFLJ\n\
             UNIX_EPOCH + Duration::from_secs(1_800_000_000),
         )
         .unwrap();
-        let identity = Certificate::builder(subject.clone(), validity, CertificateProfile::Server)
-            .serial_number(SerialNumber::new([1]).unwrap())
-            .dns_name(DnsName::new("localhost").unwrap())
-            .generate_self_signed()
-            .unwrap();
-        let certificate = identity.certificate();
+        let key = PrivateKey::generate_p256().unwrap();
+        let certificate =
+            Certificate::builder(subject.clone(), validity, CertificateProfile::Server)
+                .serial_number(SerialNumber::new([1]).unwrap())
+                .dns_name(DnsName::new("localhost").unwrap())
+                .self_signed(&key)
+                .unwrap();
 
         certificate
-            .verify_signature(&identity.private_key().public_key().unwrap())
+            .verify_signature(&key.public_key().unwrap())
             .unwrap();
         assert_eq!(certificate.subject().unwrap(), subject);
         assert_eq!(certificate.issuer().unwrap(), subject);
         assert_eq!(certificate.validity().unwrap(), validity);
         assert_eq!(certificate.serial_number().unwrap().as_bytes(), &[1]);
         let pem = certificate.to_pem().unwrap();
-        assert_eq!(Certificate::from_pem(&pem).unwrap(), *certificate);
+        assert_eq!(Certificate::from_pem(&pem).unwrap(), certificate);
     }
 
     #[test]
@@ -717,21 +695,20 @@ QApAsxn68lJrkUzlT3ewD6tTkBLiWRCJBtfj+eniupX3BLL49h6PSFLJ\n\
             SubjectAltName::Dns(DnsName::new("localhost").unwrap()),
             SubjectAltName::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         ];
-        let identity = Certificate::builder(subject.clone(), validity, CertificateProfile::Server)
-            .serial_number(SerialNumber::new([0x01, 0x02]).unwrap())
-            .subject_alt_name(names[0].clone())
-            .subject_alt_name(names[1].clone())
-            .generate_self_signed()
-            .unwrap();
+        let key = PrivateKey::generate_p256().unwrap();
+        let certificate =
+            Certificate::builder(subject.clone(), validity, CertificateProfile::Server)
+                .serial_number(SerialNumber::new([0x01, 0x02]).unwrap())
+                .subject_alt_name(names[0].clone())
+                .subject_alt_name(names[1].clone())
+                .self_signed(&key)
+                .unwrap();
 
-        let details = identity.certificate().details().unwrap();
+        let details = certificate.details().unwrap();
         assert_eq!(details.subject(), &subject);
         assert_eq!(details.issuer(), &subject);
         assert_eq!(details.subject_alt_names(), names.as_slice());
-        assert_eq!(
-            details.public_key(),
-            &identity.private_key().public_key().unwrap()
-        );
+        assert_eq!(details.public_key(), &key.public_key().unwrap());
         assert_eq!(details.validity(), validity);
         assert_eq!(details.serial_number().as_bytes(), &[0x01, 0x02]);
     }
@@ -750,7 +727,7 @@ QApAsxn68lJrkUzlT3ewD6tTkBLiWRCJBtfj+eniupX3BLL49h6PSFLJ\n\
             UNIX_EPOCH + Duration::from_secs(1_800_000_000),
         )
         .unwrap();
-        let leaf_key = PrivateKey::generate().unwrap();
+        let leaf_key = PrivateKey::generate_p256().unwrap();
         let builder = Certificate::builder(
             DistinguishedName::builder()
                 .common_name("leaf.example")
@@ -794,7 +771,7 @@ QApAsxn68lJrkUzlT3ewD6tTkBLiWRCJBtfj+eniupX3BLL49h6PSFLJ\n\
             UNIX_EPOCH + Duration::from_secs(1_800_000_000),
         )
         .unwrap();
-        let leaf_key = PrivateKey::generate().unwrap();
+        let leaf_key = PrivateKey::generate_p256().unwrap();
         let leaf = Certificate::builder(
             DistinguishedName::builder()
                 .common_name("leaf.example")
@@ -829,6 +806,7 @@ QApAsxn68lJrkUzlT3ewD6tTkBLiWRCJBtfj+eniupX3BLL49h6PSFLJ\n\
     #[test]
     fn builds_and_reads_an_rsa_self_signed_certificate() {
         let key = PrivateKey::generate_rsa(RsaKeySize::Bits2048).unwrap();
+        let ecdsa_key = PrivateKey::generate_p256().unwrap();
         let subject = DistinguishedName::builder()
             .common_name("localhost")
             .build()
@@ -838,14 +816,91 @@ QApAsxn68lJrkUzlT3ewD6tTkBLiWRCJBtfj+eniupX3BLL49h6PSFLJ\n\
             UNIX_EPOCH + Duration::from_secs(1_800_000_000),
         )
         .unwrap();
-        let certificate = Certificate::builder(subject, validity, CertificateProfile::Server)
-            .dns_name(DnsName::new("localhost").unwrap())
+        let builder = Certificate::builder(subject, validity, CertificateProfile::Server)
+            .dns_name(DnsName::new("localhost").unwrap());
+        assert!(matches!(
+            builder.clone().self_signed(&key),
+            Err(Error::InvalidInput {
+                field: "RSA signature hash",
+                ..
+            })
+        ));
+        assert!(matches!(
+            builder
+                .clone()
+                .rsa_signature_hash(RsaSignatureHash::Sha384)
+                .self_signed(&ecdsa_key),
+            Err(Error::InvalidInput {
+                field: "RSA signature hash",
+                ..
+            })
+        ));
+        let certificate = builder
+            .rsa_signature_hash(RsaSignatureHash::Sha384)
             .self_signed(&key)
             .unwrap();
 
         let parsed = Certificate::from_der(certificate.as_der()).unwrap();
         assert_eq!(parsed.public_key().unwrap(), key.public_key().unwrap());
         parsed.verify_signature(&key.public_key().unwrap()).unwrap();
+
+        let rsa_ca = Certificate::builder(
+            DistinguishedName::builder()
+                .common_name("RSA CA")
+                .build()
+                .unwrap(),
+            validity,
+            CertificateProfile::CertificateAuthority { path_length: None },
+        )
+        .rsa_signature_hash(RsaSignatureHash::Sha256)
+        .self_signed(&key)
+        .unwrap();
+        let ecdsa_ca = Certificate::builder(
+            DistinguishedName::builder()
+                .common_name("ECDSA CA")
+                .build()
+                .unwrap(),
+            validity,
+            CertificateProfile::CertificateAuthority { path_length: None },
+        )
+        .self_signed(&ecdsa_key)
+        .unwrap();
+        let leaf_builder = Certificate::builder(
+            DistinguishedName::builder()
+                .common_name("leaf.example")
+                .build()
+                .unwrap(),
+            validity,
+            CertificateProfile::Server,
+        )
+        .dns_name(DnsName::new("leaf.example").unwrap());
+        // RSA issuer requires an explicit RSA signature hash even for an ECDSA subject.
+        assert!(matches!(
+            leaf_builder
+                .clone()
+                .signed_by(&ecdsa_key.public_key().unwrap(), &rsa_ca, &key),
+            Err(Error::InvalidInput {
+                field: "RSA signature hash",
+                ..
+            })
+        ));
+        // ECDSA issuer rejects an RSA signature hash even when the subject key is RSA.
+        assert!(matches!(
+            leaf_builder
+                .clone()
+                .rsa_signature_hash(RsaSignatureHash::Sha256)
+                .signed_by(&key.public_key().unwrap(), &ecdsa_ca, &ecdsa_key),
+            Err(Error::InvalidInput {
+                field: "RSA signature hash",
+                ..
+            })
+        ));
+        let rsa_leaf_from_ecdsa_ca = leaf_builder
+            .signed_by(&key.public_key().unwrap(), &ecdsa_ca, &ecdsa_key)
+            .unwrap();
+        rsa_leaf_from_ecdsa_ca
+            .verify_signature(&ecdsa_ca.public_key().unwrap())
+            .unwrap();
     }
 
     #[test]
@@ -856,9 +911,10 @@ QApAsxn68lJrkUzlT3ewD6tTkBLiWRCJBtfj+eniupX3BLL49h6PSFLJ\n\
         )
         .unwrap();
         let empty_subject = DistinguishedName::builder().build().unwrap();
+        let issuer_key = PrivateKey::generate_p256().unwrap();
         assert!(matches!(
             Certificate::builder(empty_subject, validity, CertificateProfile::Server)
-                .generate_self_signed(),
+                .self_signed(&issuer_key),
             Err(Error::InvalidInput {
                 field: "subject",
                 ..
@@ -871,14 +927,13 @@ QApAsxn68lJrkUzlT3ewD6tTkBLiWRCJBtfj+eniupX3BLL49h6PSFLJ\n\
                 CertificateProfile::CertificateAuthority { path_length: None },
             )
             .dns_name(DnsName::new("ca.example").unwrap())
-            .generate_self_signed(),
+            .self_signed(&issuer_key),
             Err(Error::InvalidInput {
                 field: "subject",
                 ..
             })
         ));
 
-        let issuer_key = PrivateKey::generate().unwrap();
         let non_ca = Certificate::builder(
             DistinguishedName::builder()
                 .common_name("Not a CA")
@@ -889,7 +944,7 @@ QApAsxn68lJrkUzlT3ewD6tTkBLiWRCJBtfj+eniupX3BLL49h6PSFLJ\n\
         )
         .self_signed(&issuer_key)
         .unwrap();
-        let subject_key = PrivateKey::generate().unwrap().public_key().unwrap();
+        let subject_key = PrivateKey::generate_p256().unwrap().public_key().unwrap();
         assert!(matches!(
             Certificate::builder(
                 DistinguishedName::builder()

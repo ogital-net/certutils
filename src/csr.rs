@@ -1,7 +1,8 @@
 use std::net::IpAddr;
 
 use crate::{
-    ffi, DistinguishedName, DnsName, Error, PrivateKey, PublicKey, Result, SubjectAltName,
+    ffi, DistinguishedName, DnsName, Error, PrivateKey, PublicKey, Result, RsaSignatureHash,
+    SubjectAltName,
 };
 
 /// An owned, signed PKCS#10 certificate signing request.
@@ -22,8 +23,9 @@ impl CertificateSigningRequest {
 
     /// Parses a DER-encoded request and verifies its signature.
     ///
-    /// The signature algorithm must be ECDSA with SHA-256 or SHA-384, or RSA
-    /// PKCS#1 v1.5 with SHA-256 or SHA-384.
+    /// Accepts ECDSA with SHA-256, SHA-384, or SHA-512 and RSA PKCS#1 v1.5 with
+    /// SHA-256 or SHA-384. The `pq` feature also accepts pure ML-DSA-44,
+    /// ML-DSA-65, and ML-DSA-87 signatures.
     pub fn from_der(der: &[u8]) -> Result<Self> {
         let request = parse_request(der)?;
         request.verify_signature().map_err(map_csr_error)?;
@@ -135,6 +137,7 @@ pub struct CertificateSigningRequestBuilder {
     subject: Option<DistinguishedName>,
     subject_alt_names: Vec<SubjectAltName>,
     ca_request: Option<ffi::x509::CaRequest>,
+    rsa_signature_hash: Option<RsaSignatureHash>,
 }
 
 impl CertificateSigningRequestBuilder {
@@ -144,6 +147,14 @@ impl CertificateSigningRequestBuilder {
     /// ACME requests that identify the subject entirely through SANs.
     pub fn subject(mut self, subject: DistinguishedName) -> Self {
         self.subject = Some(subject);
+        self
+    }
+
+    /// Selects the PKCS#1 v1.5 signature hash for an RSA signing key.
+    ///
+    /// Required for RSA keys. Omit for non-RSA keys.
+    pub fn rsa_signature_hash(mut self, hash: RsaSignatureHash) -> Self {
+        self.rsa_signature_hash = Some(hash);
         self
     }
 
@@ -187,6 +198,7 @@ impl CertificateSigningRequestBuilder {
             &subject_alt_names,
             self.ca_request,
             key.as_ffi(),
+            self.rsa_signature_hash,
         )
         .map_err(map_csr_error)?;
         let der = request.to_der().map_err(map_csr_error)?;
@@ -211,6 +223,10 @@ fn map_csr_error(error: ffi::Error) -> Error {
         },
         ffi::Error::UnsupportedAlgorithm => Error::Unsupported {
             feature: "signature algorithm",
+        },
+        ffi::Error::InvalidRsaSignatureHash(reason) => Error::InvalidInput {
+            field: "RSA signature hash",
+            reason: reason.to_owned(),
         },
         ffi::Error::UnsupportedNameAttribute => Error::Unsupported {
             feature: "distinguished-name attribute",
@@ -238,8 +254,8 @@ mod tests {
 
     use super::CertificateSigningRequest;
     use crate::{
-        DistinguishedName, DnsName, Error, PrivateKey, RsaKeySize, SignatureAlgorithm,
-        SubjectAltName,
+        DistinguishedName, DnsName, Error, PrivateKey, RsaKeySize, RsaSignatureHash,
+        SignatureAlgorithm, SubjectAltName,
     };
 
     const LIBRESSL_RSA_CSR: &str = "-----BEGIN CERTIFICATE REQUEST-----\n\
@@ -260,7 +276,7 @@ wWN9B0Ey8LjQt3WjVNcKyX1fDHu/WkHdby5n2Njmjg==\n\
 
     #[test]
     fn builds_and_parses_a_signed_request() {
-        let key = PrivateKey::generate().unwrap();
+        let key = PrivateKey::generate_p256().unwrap();
         let subject = DistinguishedName::builder()
             .common_name("example.com")
             .build()
@@ -289,7 +305,7 @@ wWN9B0Ey8LjQt3WjVNcKyX1fDHu/WkHdby5n2Njmjg==\n\
 
     #[test]
     fn reads_all_fields_in_one_pass() {
-        let key = PrivateKey::generate().unwrap();
+        let key = PrivateKey::generate_p256().unwrap();
         let subject = DistinguishedName::builder()
             .common_name("example.com")
             .build()
@@ -314,10 +330,25 @@ wWN9B0Ey8LjQt3WjVNcKyX1fDHu/WkHdby5n2Njmjg==\n\
     #[test]
     fn builds_and_parses_an_rsa_signed_request() {
         let key = PrivateKey::generate_rsa(RsaKeySize::Bits2048).unwrap();
-        let request = CertificateSigningRequest::builder()
-            .dns_name(DnsName::new("example.com").unwrap())
-            .build(&key)
-            .unwrap();
+        let key = PrivateKey::from_pkcs8_der(&key.to_pkcs8_der().unwrap()).unwrap();
+        let builder =
+            CertificateSigningRequest::builder().dns_name(DnsName::new("example.com").unwrap());
+        assert!(matches!(
+            builder.clone().build(&key),
+            Err(Error::InvalidInput {
+                field: "RSA signature hash",
+                ..
+            })
+        ));
+        let builder = builder.rsa_signature_hash(RsaSignatureHash::Sha384);
+        assert!(matches!(
+            builder.clone().build(&PrivateKey::generate_p256().unwrap()),
+            Err(Error::InvalidInput {
+                field: "RSA signature hash",
+                ..
+            })
+        ));
+        let request = builder.build(&key).unwrap();
 
         let parsed = CertificateSigningRequest::from_der(request.as_der()).unwrap();
         assert_eq!(parsed.public_key().unwrap(), key.public_key().unwrap());
@@ -332,7 +363,7 @@ wWN9B0Ey8LjQt3WjVNcKyX1fDHu/WkHdby5n2Njmjg==\n\
         let request = CertificateSigningRequest::from_pem(LIBRESSL_RSA_CSR).unwrap();
         assert_eq!(
             request.public_key().unwrap().algorithm(),
-            SignatureAlgorithm::RsaPkcs1Sha256
+            SignatureAlgorithm::RsaPkcs1
         );
         assert_eq!(
             request.subject().unwrap(),
@@ -351,11 +382,17 @@ wWN9B0Ey8LjQt3WjVNcKyX1fDHu/WkHdby5n2Njmjg==\n\
             SubjectAltName::Ip("192.0.2.1".parse().unwrap()),
             SubjectAltName::Ip("2001:db8::1".parse().unwrap()),
         ];
-        for key in [
-            PrivateKey::generate().unwrap(),
-            PrivateKey::generate_rsa(RsaKeySize::Bits2048).unwrap(),
+        for (key, rsa_hash) in [
+            (PrivateKey::generate_p256().unwrap(), None),
+            (
+                PrivateKey::generate_rsa(RsaKeySize::Bits2048).unwrap(),
+                Some(RsaSignatureHash::Sha256),
+            ),
         ] {
             let mut builder = CertificateSigningRequest::builder();
+            if let Some(hash) = rsa_hash {
+                builder = builder.rsa_signature_hash(hash);
+            }
             for name in &names {
                 builder = builder.subject_alt_name(name.clone());
             }
@@ -374,14 +411,19 @@ wWN9B0Ey8LjQt3WjVNcKyX1fDHu/WkHdby5n2Njmjg==\n\
 
     #[test]
     fn rejects_tampered_request_signatures() {
-        for key in [
-            PrivateKey::generate().unwrap(),
-            PrivateKey::generate_rsa(RsaKeySize::Bits2048).unwrap(),
+        for (key, rsa_hash) in [
+            (PrivateKey::generate_p256().unwrap(), None),
+            (
+                PrivateKey::generate_rsa(RsaKeySize::Bits2048).unwrap(),
+                Some(RsaSignatureHash::Sha256),
+            ),
         ] {
-            let request = CertificateSigningRequest::builder()
-                .dns_name(DnsName::new("example.com").unwrap())
-                .build(&key)
-                .unwrap();
+            let mut builder =
+                CertificateSigningRequest::builder().dns_name(DnsName::new("example.com").unwrap());
+            if let Some(hash) = rsa_hash {
+                builder = builder.rsa_signature_hash(hash);
+            }
+            let request = builder.build(&key).unwrap();
             CertificateSigningRequest::from_der(request.as_der()).unwrap();
             let mut der = request.as_der().to_vec();
             *der.last_mut().unwrap() ^= 1;
@@ -412,7 +454,7 @@ wWN9B0Ey8LjQt3WjVNcKyX1fDHu/WkHdby5n2Njmjg==\n\
                 encoding: "PKCS#10 PEM"
             })
         ));
-        let key = PrivateKey::generate().unwrap();
+        let key = PrivateKey::generate_p256().unwrap();
         let request = CertificateSigningRequest::builder().build(&key).unwrap();
         CertificateSigningRequest::from_der(request.as_der()).unwrap();
         let mut trailing = request.as_der().to_vec();

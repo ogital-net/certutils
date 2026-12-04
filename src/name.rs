@@ -270,6 +270,7 @@ fn map_name_error(error: ffi::Error) -> Error {
         },
         ffi::Error::Allocation
         | ffi::Error::Crypto
+        | ffi::Error::InvalidRsaSignatureHash(_)
         | ffi::Error::UnsupportedAlgorithm
         | ffi::Error::UnsupportedSubjectAltName
         | ffi::Error::Verification => Error::Crypto,
@@ -308,12 +309,13 @@ mod tests {
 
     #[test]
     fn rejects_nul_in_imported_certificate_and_request_names() {
-        let key = PrivateKey::generate().unwrap();
+        let key = PrivateKey::generate_p256().unwrap();
         let subject =
             ffi::DistinguishedName::new([(ffi::NameAttribute::Common, "bad\0name")]).unwrap();
         let certificate = ffi::Certificate::self_signed(
             ffi::x509::CertificateParams {
                 subject: &subject,
+                rsa_signature_hash: None,
                 not_before: 0,
                 not_after: 1,
                 serial_number: Some(&[1]),
@@ -327,7 +329,8 @@ mod tests {
         certificate
             .verify_signature(&key.public_key().unwrap())
             .unwrap();
-        let request = ffi::CertificateRequest::build(&subject, &[], None, key.as_ffi()).unwrap();
+        let request =
+            ffi::CertificateRequest::build(&subject, &[], None, key.as_ffi(), None).unwrap();
         let request = CertificateSigningRequest::from_der(&request.to_der().unwrap()).unwrap();
         for result in [
             certificate.subject().map(|_| ()),

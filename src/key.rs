@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::{ffi, Error, Result};
 
-/// A signature algorithm supported by this crate.
+/// A key's algorithm and, when fixed by this crate, its signing hash.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum SignatureAlgorithm {
@@ -10,8 +10,23 @@ pub enum SignatureAlgorithm {
     EcdsaP256Sha256,
     /// ECDSA over NIST P-384 with SHA-384.
     EcdsaP384Sha384,
-    /// RSA PKCS#1 v1.5 with SHA-256.
-    RsaPkcs1Sha256,
+    /// ECDSA over NIST P-521 with SHA-512.
+    EcdsaP521Sha512,
+    /// Pure ML-DSA using the specified FIPS 204 parameter set.
+    #[cfg(feature = "pq")]
+    MlDsa(MlDsaParameterSet),
+    /// RSA with PKCS#1 v1.5 signing and a caller-selected hash.
+    RsaPkcs1,
+}
+
+/// The hash for an RSA PKCS#1 v1.5 certificate or CSR signature.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum RsaSignatureHash {
+    /// SHA-256.
+    Sha256,
+    /// SHA-384.
+    Sha384,
 }
 
 /// A supported RSA modulus size.
@@ -26,6 +41,19 @@ pub enum RsaKeySize {
     Bits4096,
 }
 
+/// A supported FIPS 204 ML-DSA parameter set.
+#[cfg(feature = "pq")]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum MlDsaParameterSet {
+    /// ML-DSA-44.
+    MlDsa44,
+    /// ML-DSA-65.
+    MlDsa65,
+    /// ML-DSA-87.
+    MlDsa87,
+}
+
 impl RsaKeySize {
     fn bits(self) -> u32 {
         match self {
@@ -38,7 +66,8 @@ impl RsaKeySize {
 
 /// An opaque private key used to sign certificates and CSRs.
 ///
-/// Supported private keys use P-256, P-384, or RSA with unencrypted PKCS#8 encoding.
+/// Supports ECDSA P-256, P-384, P-521, and RSA in unencrypted PKCS#8.
+/// The `pq` feature adds ML-DSA support.
 /// Imported RSA keys must have a modulus of at least 2048 bits and use the
 /// public exponent 65537.
 pub struct PrivateKey {
@@ -47,11 +76,6 @@ pub struct PrivateKey {
 }
 
 impl PrivateKey {
-    /// Generates a private key using the default algorithm, ECDSA P-256.
-    pub fn generate() -> Result<Self> {
-        Self::generate_p256()
-    }
-
     /// Generates a new ECDSA P-256 private key using AWS-LC randomness.
     pub fn generate_p256() -> Result<Self> {
         ffi::PrivateKey::generate_p256()
@@ -72,17 +96,43 @@ impl PrivateKey {
             .map_err(|error| map_key_error(error, "PKCS#8"))
     }
 
+    /// Generates a new ECDSA P-521 private key for SHA-512 signatures.
+    pub fn generate_p521() -> Result<Self> {
+        ffi::PrivateKey::generate_p521()
+            .map(|inner| Self {
+                inner,
+                algorithm: SignatureAlgorithm::EcdsaP521Sha512,
+            })
+            .map_err(|error| map_key_error(error, "PKCS#8"))
+    }
+
+    /// Generates a new ML-DSA private key for the specified parameter set.
+    #[cfg(feature = "pq")]
+    pub fn generate_ml_dsa(parameter_set: MlDsaParameterSet) -> Result<Self> {
+        ffi::PrivateKey::generate_ml_dsa(parameter_set)
+            .map(|inner| Self {
+                inner,
+                algorithm: SignatureAlgorithm::MlDsa(parameter_set),
+            })
+            .map_err(|error| map_key_error(error, "PKCS#8"))
+    }
+
     /// Generates a new RSA private key using AWS-LC randomness.
     pub fn generate_rsa(size: RsaKeySize) -> Result<Self> {
         ffi::PrivateKey::generate_rsa(size.bits())
             .map(|inner| Self {
                 inner,
-                algorithm: SignatureAlgorithm::RsaPkcs1Sha256,
+                algorithm: SignatureAlgorithm::RsaPkcs1,
             })
             .map_err(|error| map_key_error(error, "PKCS#8"))
     }
 
     /// Imports a supported unencrypted PKCS#8 private key from DER.
+    ///
+    /// For ML-DSA keys (`pq` feature), AWS-LC accepts RFC 9881 `seed`,
+    /// `expandedKey`, and `both` encodings. Keys imported in `expandedKey`-only
+    /// form can sign and derive their public key, but cannot be re-exported as
+    /// PKCS#8 or JWK.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self> {
         let inner = ffi::PrivateKey::from_pkcs8_der(der)
             .map_err(|error| map_key_error(error, "PKCS#8 DER"))?;
@@ -99,6 +149,8 @@ impl PrivateKey {
     /// Requires one header-free `PRIVATE KEY` block at the start of the input,
     /// followed only by optional ASCII whitespace. The decoded payload must
     /// contain exactly one PKCS#8 DER value.
+    ///
+    /// Applies the same key-format rules as [`PrivateKey::from_pkcs8_der`].
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self> {
         let inner = ffi::PrivateKey::from_pkcs8_pem(pem)
             .map_err(|error| map_key_error(error, "PKCS#8 PEM"))?;
@@ -110,7 +162,7 @@ impl PrivateKey {
         Ok(Self { inner, algorithm })
     }
 
-    /// Returns the key's signature algorithm.
+    /// Returns the key's algorithm. RSA keys do not specify a signing hash.
     pub fn algorithm(&self) -> SignatureAlgorithm {
         self.algorithm
     }
@@ -128,14 +180,32 @@ impl PrivateKey {
     }
 
     /// Exports the private key as unencrypted PKCS#8 DER.
+    ///
+    /// Seedless (`expandedKey`-only) ML-DSA private keys cannot be encoded as
+    /// PKCS#8 by AWS-LC and return [`Error::Unsupported`].
     pub fn to_pkcs8_der(&self) -> Result<Vec<u8>> {
+        #[cfg(feature = "pq")]
+        if !self.inner.has_pkcs8_seed() {
+            return Err(Error::Unsupported {
+                feature: "seedless ML-DSA PKCS#8 export",
+            });
+        }
         self.inner
             .to_pkcs8_der()
             .map_err(|error| map_key_error(error, "PKCS#8 DER"))
     }
 
     /// Exports the private key as unencrypted PKCS#8 PEM.
+    ///
+    /// Seedless (`expandedKey`-only) ML-DSA private keys cannot be encoded as
+    /// PKCS#8 by AWS-LC and return [`Error::Unsupported`].
     pub fn to_pkcs8_pem(&self) -> Result<String> {
+        #[cfg(feature = "pq")]
+        if !self.inner.has_pkcs8_seed() {
+            return Err(Error::Unsupported {
+                feature: "seedless ML-DSA PKCS#8 export",
+            });
+        }
         self.inner
             .to_pkcs8_pem()
             .map_err(|error| map_key_error(error, "PKCS#8 PEM"))
@@ -158,8 +228,8 @@ impl fmt::Debug for PrivateKey {
 
 /// A public key encoded internally as X.509 `SubjectPublicKeyInfo`.
 ///
-/// Supports P-256, P-384, and RSA public keys. P-384 support allows reading and
-/// verifying certificates issued by P-384 certificate authorities.
+/// Supports ECDSA P-256, P-384, P-521, and RSA public keys.
+/// The `pq` feature adds ML-DSA support.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublicKey {
     spki_der: Vec<u8>,
@@ -169,7 +239,7 @@ pub struct PublicKey {
 impl PublicKey {
     /// Parses and validates a supported `SubjectPublicKeyInfo` value from DER.
     ///
-    /// EC public keys must use P-256 or P-384.
+    /// EC public keys must use P-256, P-384, or P-521.
     /// RSA keys must have a modulus of at least 2048 bits and use the public
     /// exponent 65537.
     pub fn from_spki_der(der: &[u8]) -> Result<Self> {
@@ -194,7 +264,7 @@ impl PublicKey {
     /// followed only by optional ASCII whitespace. The decoded payload must
     /// contain exactly one SPKI DER value.
     ///
-    /// EC public keys must use P-256 or P-384.
+    /// EC public keys must use P-256, P-384, or P-521.
     /// RSA keys must have a modulus of at least 2048 bits and use the public
     /// exponent 65537.
     pub fn from_spki_pem(pem: &str) -> Result<Self> {
@@ -213,7 +283,7 @@ impl PublicKey {
         })
     }
 
-    /// Returns the key's signature algorithm.
+    /// Returns the key's algorithm. RSA keys do not specify a signing hash.
     pub fn algorithm(&self) -> SignatureAlgorithm {
         self.algorithm
     }
@@ -240,7 +310,10 @@ fn signature_algorithm(algorithm: ffi::KeyAlgorithm) -> SignatureAlgorithm {
     match algorithm {
         ffi::KeyAlgorithm::EcdsaP256Sha256 => SignatureAlgorithm::EcdsaP256Sha256,
         ffi::KeyAlgorithm::EcdsaP384Sha384 => SignatureAlgorithm::EcdsaP384Sha384,
-        ffi::KeyAlgorithm::RsaPkcs1Sha256 => SignatureAlgorithm::RsaPkcs1Sha256,
+        ffi::KeyAlgorithm::EcdsaP521Sha512 => SignatureAlgorithm::EcdsaP521Sha512,
+        #[cfg(feature = "pq")]
+        ffi::KeyAlgorithm::MlDsa(parameter_set) => SignatureAlgorithm::MlDsa(parameter_set),
+        ffi::KeyAlgorithm::RsaPkcs1 => SignatureAlgorithm::RsaPkcs1,
     }
 }
 
@@ -252,6 +325,7 @@ fn map_key_error(error: ffi::Error, encoding: &'static str) -> Error {
         },
         ffi::Error::Allocation
         | ffi::Error::Crypto
+        | ffi::Error::InvalidRsaSignatureHash(_)
         | ffi::Error::UnsupportedNameAttribute
         | ffi::Error::UnsupportedSubjectAltName
         | ffi::Error::Verification => Error::Crypto,
@@ -260,7 +334,7 @@ fn map_key_error(error: ffi::Error, encoding: &'static str) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{PrivateKey, PublicKey, RsaKeySize, SignatureAlgorithm};
+    use super::{PrivateKey, PublicKey, RsaKeySize, RsaSignatureHash, SignatureAlgorithm};
     use crate::Error;
 
     fn assert_send_sync<T: Send + Sync>() {}
@@ -273,22 +347,44 @@ mod tests {
         assert_send_sync::<crate::ffi::PublicKey>();
     }
 
-    #[test]
-    fn private_and_public_keys_round_trip() {
-        for (key, algorithm) in [
-            (
-                PrivateKey::generate().unwrap(),
-                SignatureAlgorithm::EcdsaP256Sha256,
-            ),
+    fn test_keys() -> Vec<(PrivateKey, SignatureAlgorithm)> {
+        let keys = vec![
             (
                 PrivateKey::generate_p256().unwrap(),
                 SignatureAlgorithm::EcdsaP256Sha256,
             ),
             (
-                PrivateKey::generate_rsa(RsaKeySize::Bits2048).unwrap(),
-                SignatureAlgorithm::RsaPkcs1Sha256,
+                PrivateKey::generate_p384().unwrap(),
+                SignatureAlgorithm::EcdsaP384Sha384,
             ),
+            (
+                PrivateKey::generate_p521().unwrap(),
+                SignatureAlgorithm::EcdsaP521Sha512,
+            ),
+            (
+                PrivateKey::generate_rsa(RsaKeySize::Bits2048).unwrap(),
+                SignatureAlgorithm::RsaPkcs1,
+            ),
+        ];
+        #[cfg(feature = "pq")]
+        let mut keys = keys;
+        #[cfg(feature = "pq")]
+        for parameter_set in [
+            super::MlDsaParameterSet::MlDsa44,
+            super::MlDsaParameterSet::MlDsa65,
+            super::MlDsaParameterSet::MlDsa87,
         ] {
+            keys.push((
+                PrivateKey::generate_ml_dsa(parameter_set).unwrap(),
+                SignatureAlgorithm::MlDsa(parameter_set),
+            ));
+        }
+        keys
+    }
+
+    #[test]
+    fn private_and_public_keys_round_trip() {
+        for (key, algorithm) in test_keys() {
             assert_eq!(key.algorithm(), algorithm);
             let public_key = key.public_key().unwrap();
             let private_der = key.to_pkcs8_der().unwrap();
@@ -299,9 +395,11 @@ mod tests {
             ] {
                 assert_eq!(parsed.algorithm(), algorithm);
                 assert_eq!(parsed.public_key().unwrap(), public_key);
-                let request = crate::CertificateSigningRequest::builder()
-                    .build(&parsed)
-                    .unwrap();
+                let mut builder = crate::CertificateSigningRequest::builder();
+                if algorithm == SignatureAlgorithm::RsaPkcs1 {
+                    builder = builder.rsa_signature_hash(RsaSignatureHash::Sha256);
+                }
+                let request = builder.build(&parsed).unwrap();
                 assert_eq!(
                     crate::CertificateSigningRequest::from_der(request.as_der())
                         .unwrap()
@@ -322,10 +420,7 @@ mod tests {
 
     #[test]
     fn private_key_debug_is_redacted() {
-        for key in [
-            PrivateKey::generate().unwrap(),
-            PrivateKey::generate_rsa(RsaKeySize::Bits2048).unwrap(),
-        ] {
+        for (key, _) in test_keys() {
             let expected = format!(
                 "PrivateKey {{ algorithm: {:?}, private_material: \"[REDACTED]\" }}",
                 key.algorithm()

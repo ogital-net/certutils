@@ -1,6 +1,8 @@
 use std::time::{Duration, SystemTime};
 
-use certutils::{Certificate, CertificateProfile, DistinguishedName, DnsName, Validity};
+use certutils::{
+    Certificate, CertificateProfile, DistinguishedName, DnsName, PrivateKey, Validity,
+};
 
 fn main() -> certutils::Result<()> {
     let now = SystemTime::now();
@@ -10,14 +12,13 @@ fn main() -> certutils::Result<()> {
         .organization("Local Development")
         .build()?;
 
-    let identity = Certificate::builder(subject, validity, CertificateProfile::Server)
+    let key = PrivateKey::generate_p256()?;
+    let certificate = Certificate::builder(subject, validity, CertificateProfile::Server)
         .dns_name(DnsName::new("localhost")?)
         .ip_address("127.0.0.1".parse().expect("valid IP address"))
-        .generate_self_signed()?;
+        .self_signed(&key)?;
 
-    identity
-        .certificate()
-        .verify_signature(&identity.private_key().public_key()?)?;
-    println!("{}", identity.certificate().to_pem()?);
+    certificate.verify_signature(&key.public_key()?)?;
+    println!("{}", certificate.to_pem()?);
     Ok(())
 }

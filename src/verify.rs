@@ -154,7 +154,9 @@ fn map_verification_error(error: ffi::Error) -> Error {
         ffi::Error::UnsupportedSubjectAltName => Error::Unsupported {
             feature: "subject alternative name",
         },
-        ffi::Error::Allocation | ffi::Error::Crypto => Error::Crypto,
+        ffi::Error::Allocation | ffi::Error::Crypto | ffi::Error::InvalidRsaSignatureHash(_) => {
+            Error::Crypto
+        }
     }
 }
 
@@ -165,7 +167,7 @@ mod tests {
     use super::{CertificateVerifier, VerificationOptions, VerificationPurpose};
     use crate::{
         Certificate, CertificateProfile, DistinguishedName, DnsName, PrivateKey, RsaKeySize,
-        Validity,
+        RsaSignatureHash, Validity,
     };
 
     #[test]
@@ -175,7 +177,7 @@ mod tests {
             UNIX_EPOCH + Duration::from_secs(1_800_000_000),
         )
         .unwrap();
-        let issuer_key = PrivateKey::generate().unwrap();
+        let issuer_key = PrivateKey::generate_p256().unwrap();
         let issuer = Certificate::builder(
             DistinguishedName::builder()
                 .common_name("Purpose test CA")
@@ -187,7 +189,7 @@ mod tests {
         .self_signed(&issuer_key)
         .unwrap();
         let verifier = CertificateVerifier::new([issuer.clone()]);
-        let key = PrivateKey::generate().unwrap();
+        let key = PrivateKey::generate_p256().unwrap();
         let name = crate::SubjectAltName::Dns(DnsName::new("service.example.com").unwrap());
         for (profile, server, client) in [
             (CertificateProfile::Server, true, false),
@@ -255,7 +257,7 @@ mod tests {
             UNIX_EPOCH + Duration::from_secs(1_800_000_000),
         )
         .unwrap();
-        let ca_key = PrivateKey::generate().unwrap();
+        let ca_key = PrivateKey::generate_p256().unwrap();
         let ca_subject = DistinguishedName::builder()
             .common_name("Test CA")
             .build()
@@ -270,7 +272,7 @@ mod tests {
         .self_signed(&ca_key)
         .unwrap();
 
-        let leaf_key = PrivateKey::generate().unwrap();
+        let leaf_key = PrivateKey::generate_p256().unwrap();
         let leaf = Certificate::builder(
             DistinguishedName::builder()
                 .common_name("localhost")
@@ -339,10 +341,10 @@ mod tests {
                 path_length: Some(0),
             },
         )
-        .generate_self_signed()
+        .self_signed(&PrivateKey::generate_p256().unwrap())
         .unwrap();
         assert!(matches!(
-            CertificateVerifier::new([other_ca.certificate().clone()]).verify(&leaf, &[], &options),
+            CertificateVerifier::new([other_ca]).verify(&leaf, &[], &options),
             Err(crate::Error::Verification)
         ));
     }
@@ -373,24 +375,49 @@ mod tests {
 
     #[test]
     fn verifies_a_certificate_signed_by_an_rsa_issuer() {
+        let ca_key = PrivateKey::generate_rsa(RsaKeySize::Bits2048).unwrap();
+        let leaf_key = PrivateKey::generate_p256().unwrap();
+        assert_verifies_server_chain(&ca_key, &leaf_key, Some(RsaSignatureHash::Sha384));
+    }
+
+    #[test]
+    fn verifies_p521_server_chain() {
+        let ca_key = PrivateKey::generate_p521().unwrap();
+        let leaf_key = PrivateKey::generate_p521().unwrap();
+        assert_verifies_server_chain(&ca_key, &leaf_key, None);
+    }
+
+    #[cfg(feature = "pq")]
+    #[test]
+    fn verifies_ml_dsa_server_chains() {
+        use crate::MlDsaParameterSet::{MlDsa44, MlDsa65, MlDsa87};
+
+        for parameter_set in [MlDsa44, MlDsa65, MlDsa87] {
+            let ca_key = PrivateKey::generate_ml_dsa(parameter_set).unwrap();
+            let leaf_key = PrivateKey::generate_ml_dsa(parameter_set).unwrap();
+            assert_verifies_server_chain(&ca_key, &leaf_key, None);
+        }
+    }
+
+    fn assert_verifies_server_chain(
+        ca_key: &PrivateKey,
+        leaf_key: &PrivateKey,
+        rsa_hash: Option<RsaSignatureHash>,
+    ) {
         let validity = Validity::new(
             UNIX_EPOCH + Duration::from_secs(1_700_000_000),
             UNIX_EPOCH + Duration::from_secs(1_800_000_000),
         )
         .unwrap();
-        let ca_key = PrivateKey::generate_rsa(RsaKeySize::Bits2048).unwrap();
-        let ca = Certificate::builder(
+        let mut ca_builder = Certificate::builder(
             DistinguishedName::builder()
-                .common_name("RSA Test CA")
+                .common_name("Test CA")
                 .build()
                 .unwrap(),
             validity,
             CertificateProfile::CertificateAuthority { path_length: None },
-        )
-        .self_signed(&ca_key)
-        .unwrap();
-        let leaf_key = PrivateKey::generate().unwrap();
-        let leaf = Certificate::builder(
+        );
+        let mut leaf_builder = Certificate::builder(
             DistinguishedName::builder()
                 .common_name("localhost")
                 .build()
@@ -398,9 +425,16 @@ mod tests {
             validity,
             CertificateProfile::Server,
         )
-        .dns_name(DnsName::new("localhost").unwrap())
-        .signed_by(&leaf_key.public_key().unwrap(), &ca, &ca_key)
-        .unwrap();
+        .dns_name(DnsName::new("localhost").unwrap());
+        if let Some(hash) = rsa_hash {
+            ca_builder = ca_builder.rsa_signature_hash(hash);
+            leaf_builder = leaf_builder.rsa_signature_hash(hash);
+        }
+        let ca = ca_builder.self_signed(ca_key).unwrap();
+        let leaf = leaf_builder
+            .signed_by(&leaf_key.public_key().unwrap(), &ca, ca_key)
+            .unwrap();
+        assert_eq!(leaf.public_key().unwrap().algorithm(), leaf_key.algorithm());
         let options = VerificationOptions::new(VerificationPurpose::TlsServer)
             .at_time(UNIX_EPOCH + Duration::from_secs(1_750_000_000))
             .subject(crate::SubjectAltName::Dns(

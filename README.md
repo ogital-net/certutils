@@ -6,20 +6,42 @@
 
 High-level X.509 certificate utilities backed by AWS-LC.
 
-Certificates and requests use SHA-256 signatures with P-256 and RSA signing
-keys, and SHA-384 signatures with P-384 signing keys. All three key types
-support generation and unencrypted PKCS#8 import and export. When reading,
-the crate accepts ECDSA and RSA PKCS#1 v1.5 signatures with SHA-256 or SHA-384.
+Key generation requires an explicit algorithm and, for RSA or ML-DSA, an
+explicit modulus size or parameter set. Supported keys can be imported and
+exported as unencrypted PKCS#8.
 
-`PrivateKey::generate()` and `CertificateBuilder::generate_self_signed()`
-default to P-256. To create a P-384 root CA, generate the key with
-`PrivateKey::generate_p384()` and pass it to `CertificateBuilder::self_signed()`
-with a `CertificateProfile::CertificateAuthority` profile.
+| Signing key | Signature used for certificates and CSRs |
+| --- | --- |
+| ECDSA P-256, P-384, or P-521 | ECDSA with SHA-256, SHA-384, or SHA-512, respectively |
+| RSA 2048, 3072, or 4096 bits | RSA PKCS#1 v1.5 with explicitly selected SHA-256 or SHA-384 |
+| ML-DSA-44, ML-DSA-65, or ML-DSA-87 (`pq` feature) | Pure ML-DSA with the selected parameter set |
+
+## Optional features
+
+The `pq` feature enables ML-DSA key generation, import, signing, and verification
+for conventional X.509 certificates and PKCS#10 CSRs. It does not add Merkle Tree
+Certificates, ACME, or TLS handshakes. TLS peers must support ML-DSA to use
+these certificates.
+
+Use `jose4rs` for JWK conversion. Enabling both `pq` and `jose4rs` adds ML-DSA
+JWK conversion.
+
+## Migrating from 0.2
+
+Replace `PrivateKey::generate()` with an explicit generator such as
+`PrivateKey::generate_p256()` to preserve the previous behavior. Replace
+`generate_self_signed()` with explicit key generation followed by
+`CertificateBuilder::self_signed(&key)`. The builder returns the certificate;
+the caller retains the key.
+
+When signing with RSA, set `.rsa_signature_hash(RsaSignatureHash::Sha256)` on
+the builder to preserve the previous behavior. RSA keys now report
+`SignatureAlgorithm::RsaPkcs1` rather than `SignatureAlgorithm::RsaPkcs1Sha256`.
 
 ## Minimum supported Rust version
 
-The core crate supports Rust 1.71 and newer. The optional `jose4rs` feature
-currently requires Rust 1.88, matching `jose4rs`.
+The core crate, including `pq`, supports Rust 1.71 and newer. The `jose4rs`
+feature requires Rust 1.88, matching `jose4rs`.
 
 ## Verification policy
 
@@ -44,23 +66,24 @@ use certutils::{
 fn main() -> certutils::Result<()> {
     let now = SystemTime::now();
     let validity = Validity::new(now, now + Duration::from_secs(3600))?;
+    let authority_key = PrivateKey::generate_p384()?;
     let authority = Certificate::builder(
         DistinguishedName::builder().common_name("Example CA").build()?,
         validity,
         CertificateProfile::CertificateAuthority { path_length: Some(0) },
     )
-    .generate_self_signed()?;
-    let server_key = PrivateKey::generate()?;
+    .self_signed(&authority_key)?;
+    let server_key = PrivateKey::generate_p384()?;
     let server = Certificate::builder(
         DistinguishedName::builder().common_name("localhost").build()?,
         validity,
         CertificateProfile::Server,
     )
     .dns_name(DnsName::new("localhost")?)
-    .signed_by(&server_key.public_key()?, authority.certificate(), authority.private_key())?;
+    .signed_by(&server_key.public_key()?, &authority, &authority_key)?;
     let options = VerificationOptions::new(VerificationPurpose::TlsServer)
         .subject(SubjectAltName::Dns(DnsName::new("localhost")?));
-    let verifier = CertificateVerifier::new([authority.certificate().clone()]);
+    let verifier = CertificateVerifier::new([authority]);
     verifier.verify(&server, &[], &options)?;
     Ok(())
 }
@@ -72,7 +95,7 @@ fn main() -> certutils::Result<()> {
 use certutils::{CertificateSigningRequest, DistinguishedName, DnsName, PrivateKey};
 
 fn main() -> certutils::Result<()> {
-    let key = PrivateKey::generate()?;
+    let key = PrivateKey::generate_p384()?;
     let subject = DistinguishedName::builder()
         .common_name("example.com")
         .build()?;
@@ -113,17 +136,21 @@ is no helper that binds a verified CSR to an approved issuance template.
 A configured chain can be serialized as PEM. Verification does not return the
 selected chain, and the library does not publish or check CRLs or OCSP.
 
-## RSA key generation
+## RSA signing
 
-Generated RSA keys use PKCS#1 v1.5 signatures with SHA-256.
+Choose SHA-256 or SHA-384 on the builder for each RSA signature. The hash is
+not part of the key, so the same choice applies to generated and imported
+keys. For CA-issued certificates, this option applies to the issuer's key,
+not the subject's key.
 
 ```rust
-use certutils::{CertificateSigningRequest, DnsName, PrivateKey, RsaKeySize};
+use certutils::{CertificateSigningRequest, DnsName, PrivateKey, RsaKeySize, RsaSignatureHash};
 
 fn main() -> certutils::Result<()> {
-    let key = PrivateKey::generate_rsa(RsaKeySize::Bits2048)?;
+    let key = PrivateKey::generate_rsa(RsaKeySize::Bits3072)?;
     let _csr = CertificateSigningRequest::builder()
         .dns_name(DnsName::new("example.com")?)
+        .rsa_signature_hash(RsaSignatureHash::Sha384)
         .build(&key)?;
     Ok(())
 }
@@ -133,7 +160,7 @@ fn main() -> certutils::Result<()> {
 
 ```rust
 use std::time::{Duration, SystemTime};
-use certutils::{Certificate, CertificateProfile, DistinguishedName, DnsName, Validity};
+use certutils::{Certificate, CertificateProfile, DistinguishedName, DnsName, PrivateKey, Validity};
 
 fn main() -> certutils::Result<()> {
     let now = SystemTime::now();
@@ -141,12 +168,13 @@ fn main() -> certutils::Result<()> {
     let subject = DistinguishedName::builder()
         .common_name("localhost")
         .build()?;
-    let identity = Certificate::builder(subject, validity, CertificateProfile::Server)
+    let key = PrivateKey::generate_p256()?;
+    let certificate = Certificate::builder(subject, validity, CertificateProfile::Server)
         .dns_name(DnsName::new("localhost")?)
-        .generate_self_signed()?;
+        .self_signed(&key)?;
 
-    let _certificate_pem = identity.certificate().to_pem()?;
-    let _private_key_pem = identity.private_key().to_pkcs8_pem()?;
+    let _certificate_pem = certificate.to_pem()?;
+    let _private_key_pem = key.to_pkcs8_pem()?;
     Ok(())
 }
 ```

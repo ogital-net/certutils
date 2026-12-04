@@ -6,10 +6,19 @@ use aws_lc_sys::{
     BN_set_word, EC_GROUP_get_curve_name, EC_KEY_free, EC_KEY_generate_key, EC_KEY_get0_group,
     EC_KEY_get0_private_key, EC_KEY_new_by_curve_name, EVP_PKEY_assign, EVP_PKEY_get0_EC_KEY,
     EVP_PKEY_get0_RSA, EVP_PKEY_id, EVP_PKEY_new, NID_X9_62_prime256v1, NID_secp384r1,
-    PEM_write_bio_PKCS8_PRIV_KEY_INFO, PEM_write_bio_PUBKEY, PKCS8_PRIV_KEY_INFO_free, RSA_bits,
-    RSA_generate_key_ex, RSA_get0_key, RSA_new, EVP_PKCS82PKEY, EVP_PKEY2PKCS8, EVP_PKEY_EC,
-    EVP_PKEY_RSA, PKCS8_PRIV_KEY_INFO, RSA_F4,
+    NID_secp521r1, PEM_write_bio_PKCS8_PRIV_KEY_INFO, PEM_write_bio_PUBKEY,
+    PKCS8_PRIV_KEY_INFO_free, RSA_bits, RSA_generate_key_ex, RSA_get0_key, RSA_new, EVP_PKCS82PKEY,
+    EVP_PKEY2PKCS8, EVP_PKEY_EC, EVP_PKEY_RSA, PKCS8_PRIV_KEY_INFO, RSA_F4,
 };
+#[cfg(feature = "pq")]
+use aws_lc_sys::{
+    EVP_PKEY_CTX_free, EVP_PKEY_CTX_new_id, EVP_PKEY_CTX_pqdsa_set_params,
+    EVP_PKEY_get_private_seed, EVP_PKEY_get_raw_private_key, EVP_PKEY_keygen, EVP_PKEY_keygen_init,
+    EVP_PKEY_pqdsa_get_type, EVP_PKEY_PQDSA, NID_MLDSA44, NID_MLDSA65, NID_MLDSA87,
+};
+
+#[cfg(feature = "pq")]
+use crate::key::MlDsaParameterSet;
 
 use super::der;
 use super::owned::{BigNumber, Owned, PrivateKey, PublicKey, Rsa};
@@ -24,7 +33,10 @@ const MIN_RSA_BITS: u32 = 2048;
 pub(crate) enum KeyAlgorithm {
     EcdsaP256Sha256,
     EcdsaP384Sha384,
-    RsaPkcs1Sha256,
+    EcdsaP521Sha512,
+    #[cfg(feature = "pq")]
+    MlDsa(MlDsaParameterSet),
+    RsaPkcs1,
 }
 
 impl PrivateKey {
@@ -34,6 +46,42 @@ impl PrivateKey {
 
     pub(crate) fn generate_p384() -> Result<Self> {
         Self::generate_ec(NID_secp384r1)
+    }
+
+    pub(crate) fn generate_p521() -> Result<Self> {
+        Self::generate_ec(NID_secp521r1)
+    }
+
+    #[cfg(feature = "pq")]
+    pub(crate) fn generate_ml_dsa(parameter_set: MlDsaParameterSet) -> Result<Self> {
+        let _errors = ErrorQueueGuard::new();
+        let nid = match parameter_set {
+            MlDsaParameterSet::MlDsa44 => NID_MLDSA44,
+            MlDsaParameterSet::MlDsa65 => NID_MLDSA65,
+            MlDsaParameterSet::MlDsa87 => NID_MLDSA87,
+        };
+        // SAFETY: AWS-LC allocates a fresh EVP_PKEY_CTX with no aliases.
+        let context = unsafe {
+            Owned::from_raw(
+                EVP_PKEY_CTX_new_id(EVP_PKEY_PQDSA, ptr::null_mut()),
+                EVP_PKEY_CTX_free,
+            )?
+        };
+        let mut key = ptr::null_mut();
+        // SAFETY: `context` is live and uniquely owned; `key` is a writable output pointer
+        // that receives a freshly owned EVP_PKEY on success.
+        let generated = unsafe {
+            EVP_PKEY_keygen_init(context.as_ptr()) == 1
+                && EVP_PKEY_CTX_pqdsa_set_params(context.as_ptr(), nid) == 1
+                && EVP_PKEY_keygen(context.as_ptr(), &mut key) == 1
+        };
+        // SAFETY: `key` is either null or a uniquely owned EVP_PKEY allocated by AWS-LC;
+        // wrapping it immediately ensures cleanup even if an earlier step failed.
+        let key = unsafe { Self::from_raw(key) };
+        if !generated {
+            return Err(Error::Crypto);
+        }
+        key
     }
 
     fn generate_ec(curve: i32) -> Result<Self> {
@@ -166,6 +214,21 @@ impl PrivateKey {
         encode_public_key(self.as_ptr())
     }
 
+    #[cfg(feature = "pq")]
+    pub(crate) fn has_pkcs8_seed(&self) -> bool {
+        let _errors = ErrorQueueGuard::new();
+        // SAFETY: `self` contains a live EVP_PKEY for the duration of this call.
+        if unsafe { EVP_PKEY_id(self.as_ptr()) } == EVP_PKEY_PQDSA {
+            let mut length = 0;
+            // SAFETY: `self` is a live PQDSA key; a null output buffer queries
+            // seed availability without writing any bytes.
+            return unsafe {
+                EVP_PKEY_get_private_seed(self.as_ptr(), ptr::null_mut(), &mut length)
+            } == 1;
+        }
+        true
+    }
+
     pub(crate) fn algorithm(&self) -> Result<KeyAlgorithm> {
         let _errors = ErrorQueueGuard::new();
         validate_supported_key(self.as_ptr(), true)
@@ -229,11 +292,36 @@ fn validate_supported_key(
     // SAFETY: Callers pass a live EVP_PKEY for the duration of this function.
     match unsafe { EVP_PKEY_id(key) } {
         EVP_PKEY_EC => validate_ec(key, require_private),
+        #[cfg(feature = "pq")]
+        EVP_PKEY_PQDSA => {
+            // SAFETY: The type check above establishes that `key` is a live PQDSA EVP_PKEY.
+            let parameter_set = ml_dsa_parameter_set(unsafe { EVP_PKEY_pqdsa_get_type(key) })
+                .ok_or(Error::UnsupportedAlgorithm)?;
+            let mut length = 0;
+            // SAFETY: `key` is a live PQDSA key; a null output buffer queries private-key
+            // presence without writing any bytes.
+            if require_private
+                && unsafe { EVP_PKEY_get_raw_private_key(key, ptr::null_mut(), &mut length) } != 1
+            {
+                return Err(Error::InvalidEncoding);
+            }
+            Ok(KeyAlgorithm::MlDsa(parameter_set))
+        }
         EVP_PKEY_RSA => {
             validate_rsa(key, require_private)?;
-            Ok(KeyAlgorithm::RsaPkcs1Sha256)
+            Ok(KeyAlgorithm::RsaPkcs1)
         }
         _ => Err(Error::UnsupportedAlgorithm),
+    }
+}
+
+#[cfg(feature = "pq")]
+pub(super) fn ml_dsa_parameter_set(nid: i32) -> Option<MlDsaParameterSet> {
+    match nid {
+        NID_MLDSA44 => Some(MlDsaParameterSet::MlDsa44),
+        NID_MLDSA65 => Some(MlDsaParameterSet::MlDsa65),
+        NID_MLDSA87 => Some(MlDsaParameterSet::MlDsa87),
+        _ => None,
     }
 }
 
@@ -260,6 +348,8 @@ fn validate_ec(key: *mut aws_lc_sys::EVP_PKEY, require_private: bool) -> Result<
         KeyAlgorithm::EcdsaP256Sha256
     } else if curve == NID_secp384r1 {
         KeyAlgorithm::EcdsaP384Sha384
+    } else if curve == NID_secp521r1 {
+        KeyAlgorithm::EcdsaP521Sha512
     } else {
         return Err(Error::UnsupportedAlgorithm);
     };
@@ -319,8 +409,16 @@ mod tests {
     use crate::ffi::{Error, PrivateKey, PublicKey};
 
     #[test]
-    fn rejects_p521_keys() {
-        let key = PrivateKey::generate_ec(aws_lc_sys::NID_secp521r1).unwrap();
+    fn p521_keys_round_trip() {
+        assert_key_round_trip(
+            &PrivateKey::generate_p521().unwrap(),
+            KeyAlgorithm::EcdsaP521Sha512,
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_ec_curves() {
+        let key = PrivateKey::generate_ec(aws_lc_sys::NID_secp224r1).unwrap();
         assert!(matches!(
             PublicKey::from_spki_der(&key.public_key_der().unwrap()),
             Err(Error::UnsupportedAlgorithm)
@@ -335,6 +433,162 @@ mod tests {
         ));
     }
 
+    #[cfg(not(feature = "pq"))]
+    #[test]
+    fn rejects_ml_dsa_keys_without_pq_feature() {
+        let key = generate_raw_mldsa44();
+        assert!(matches!(
+            PublicKey::from_spki_der(&key.public_key_der().unwrap()),
+            Err(Error::UnsupportedAlgorithm)
+        ));
+        assert!(matches!(
+            PrivateKey::from_pkcs8_der(&key.to_pkcs8_der().unwrap()),
+            Err(Error::UnsupportedAlgorithm)
+        ));
+        assert!(matches!(
+            PrivateKey::from_pkcs8_pem(&key.to_pkcs8_pem().unwrap()),
+            Err(Error::UnsupportedAlgorithm)
+        ));
+    }
+
+    #[cfg(not(feature = "pq"))]
+    fn generate_raw_mldsa44() -> PrivateKey {
+        let context = unsafe {
+            super::Owned::from_raw(
+                aws_lc_sys::EVP_PKEY_CTX_new_id(aws_lc_sys::EVP_PKEY_PQDSA, std::ptr::null_mut()),
+                aws_lc_sys::EVP_PKEY_CTX_free,
+            )
+            .unwrap()
+        };
+        let mut raw = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(aws_lc_sys::EVP_PKEY_keygen_init(context.as_ptr()), 1);
+            assert_eq!(
+                aws_lc_sys::EVP_PKEY_CTX_pqdsa_set_params(
+                    context.as_ptr(),
+                    aws_lc_sys::NID_MLDSA44
+                ),
+                1
+            );
+            assert_eq!(aws_lc_sys::EVP_PKEY_keygen(context.as_ptr(), &mut raw), 1);
+            PrivateKey::from_raw(raw).unwrap()
+        }
+    }
+
+    #[cfg(feature = "pq")]
+    #[test]
+    fn ml_dsa_keys_round_trip() {
+        use crate::MlDsaParameterSet::{MlDsa44, MlDsa65, MlDsa87};
+
+        for parameter_set in [MlDsa44, MlDsa65, MlDsa87] {
+            assert_key_round_trip(
+                &PrivateKey::generate_ml_dsa(parameter_set).unwrap(),
+                KeyAlgorithm::MlDsa(parameter_set),
+            );
+        }
+    }
+
+    #[cfg(feature = "pq")]
+    #[test]
+    fn expanded_key_only_ml_dsa_imports_signs_and_rejects_pkcs8_export() {
+        use crate::MlDsaParameterSet::MlDsa44;
+
+        fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            if let Ok(len) = u8::try_from(body.len()) {
+                if len >= 0x80 {
+                    out.push(0x81);
+                }
+                out.push(len);
+            } else {
+                out.push(0x82);
+                out.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
+            }
+            out.extend_from_slice(body);
+            out
+        }
+
+        let generated = PrivateKey::generate_ml_dsa(MlDsa44).unwrap();
+        let mut raw_len = 0;
+        // SAFETY: `generated` is a live ML-DSA-44 private key.
+        let raw_private = unsafe {
+            assert_eq!(
+                aws_lc_sys::EVP_PKEY_get_raw_private_key(
+                    generated.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut raw_len
+                ),
+                1
+            );
+            let mut buffer = vec![0u8; raw_len];
+            assert_eq!(
+                aws_lc_sys::EVP_PKEY_get_raw_private_key(
+                    generated.as_ptr(),
+                    buffer.as_mut_ptr(),
+                    &mut raw_len
+                ),
+                1
+            );
+            buffer
+        };
+
+        // RFC 9881 Case 2 (`expandedKey` OCTET STRING) PKCS#8 for ML-DSA-44.
+        let oid_mldsa44 = [
+            0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11,
+        ];
+        let mut body = vec![0x02, 0x01, 0x00];
+        body.extend_from_slice(&der_tlv(0x30, &oid_mldsa44));
+        body.extend_from_slice(&der_tlv(0x04, &der_tlv(0x04, &raw_private)));
+        let expanded_pkcs8 = der_tlv(0x30, &body);
+
+        let imported = crate::PrivateKey::from_pkcs8_der(&expanded_pkcs8).unwrap();
+        assert_eq!(
+            imported.algorithm(),
+            crate::SignatureAlgorithm::MlDsa(MlDsa44)
+        );
+        assert_eq!(
+            imported.public_key().unwrap().as_spki_der(),
+            generated.public_key_der().unwrap()
+        );
+        let request = crate::CertificateSigningRequest::builder()
+            .build(&imported)
+            .unwrap();
+        assert_eq!(
+            crate::CertificateSigningRequest::from_der(request.as_der())
+                .unwrap()
+                .public_key()
+                .unwrap(),
+            imported.public_key().unwrap()
+        );
+        assert!(matches!(
+            imported.to_pkcs8_der(),
+            Err(crate::Error::Unsupported { .. })
+        ));
+        assert!(matches!(
+            imported.to_pkcs8_pem(),
+            Err(crate::Error::Unsupported { .. })
+        ));
+        #[cfg(feature = "jose4rs")]
+        assert!(matches!(
+            imported.to_jose_jwk(),
+            Err(crate::Error::Unsupported { .. })
+        ));
+        assert_eq!(unsafe { aws_lc_sys::ERR_peek_error() }, 0);
+    }
+
+    fn assert_key_round_trip(key: &PrivateKey, algorithm: KeyAlgorithm) {
+        let spki = key.public_key_der().unwrap();
+        let public_key = PublicKey::from_spki_der(&spki).unwrap();
+        assert_eq!(public_key.algorithm().unwrap(), algorithm);
+        for parsed in [
+            PrivateKey::from_pkcs8_der(&key.to_pkcs8_der().unwrap()).unwrap(),
+            PrivateKey::from_pkcs8_pem(&key.to_pkcs8_pem().unwrap()).unwrap(),
+        ] {
+            assert_eq!(parsed.algorithm().unwrap(), algorithm);
+            assert_eq!(parsed.public_key_der().unwrap(), spki);
+        }
+    }
+
     #[test]
     fn generates_p256_private_key() {
         let _key = PrivateKey::generate_p256().expect("P-256 key generation should succeed");
@@ -344,7 +598,7 @@ mod tests {
     fn generates_supported_rsa_private_keys() {
         for bits in [2048, 3072, 4096] {
             let key = PrivateKey::generate_rsa(bits).expect("RSA key generation should succeed");
-            assert_eq!(key.algorithm().unwrap(), KeyAlgorithm::RsaPkcs1Sha256);
+            assert_eq!(key.algorithm().unwrap(), KeyAlgorithm::RsaPkcs1);
             // SAFETY: `key` is a live RSA key for the duration of these calls.
             let rsa = unsafe { aws_lc_sys::EVP_PKEY_get0_RSA(key.as_ptr()) };
             assert!(!rsa.is_null());
@@ -397,15 +651,12 @@ mod tests {
         let expected_public_der = key.public_key_der().unwrap();
         let private_der = key.to_pkcs8_der().expect("PKCS#8 encoding should succeed");
         let parsed_private = PrivateKey::from_pkcs8_der(&private_der).unwrap();
-        assert_eq!(
-            parsed_private.algorithm().unwrap(),
-            KeyAlgorithm::RsaPkcs1Sha256
-        );
+        assert_eq!(parsed_private.algorithm().unwrap(), KeyAlgorithm::RsaPkcs1);
 
         let public_der = parsed_private.public_key_der().unwrap();
         assert_eq!(public_der, expected_public_der);
         let public = PublicKey::from_spki_der(&public_der).unwrap();
-        assert_eq!(public.algorithm().unwrap(), KeyAlgorithm::RsaPkcs1Sha256);
+        assert_eq!(public.algorithm().unwrap(), KeyAlgorithm::RsaPkcs1);
         assert_eq!(public.to_spki_der().unwrap(), expected_public_der);
 
         let private_pem = key.to_pkcs8_pem().unwrap();

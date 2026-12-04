@@ -57,7 +57,7 @@ fn issues_and_verifies_a_chain_with_a_generated_p384_root() {
     )
     .self_signed(&root_key)
     .unwrap();
-    let intermediate_key = PrivateKey::generate().unwrap();
+    let intermediate_key = PrivateKey::generate_p256().unwrap();
     let intermediate = Certificate::builder(
         subject("Issuing CA"),
         validity,
@@ -70,7 +70,7 @@ fn issues_and_verifies_a_chain_with_a_generated_p384_root() {
     let leaf = Certificate::builder(subject("Service"), validity, CertificateProfile::Server)
         .dns_name(DnsName::new("service.example.test").unwrap())
         .signed_by(
-            &PrivateKey::generate().unwrap().public_key().unwrap(),
+            &PrivateKey::generate_p256().unwrap().public_key().unwrap(),
             &intermediate,
             &intermediate_key,
         )

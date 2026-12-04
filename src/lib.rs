@@ -20,14 +20,15 @@ mod name;
 mod verify;
 
 pub use certificate::{
-    Certificate, CertificateBuilder, CertificateDetails, CertificateProfile, SelfSignedCertificate,
-    SerialNumber, Validity,
+    Certificate, CertificateBuilder, CertificateDetails, CertificateProfile, SerialNumber, Validity,
 };
 pub use csr::{
     CertificateSigningRequest, CertificateSigningRequestBuilder, CertificateSigningRequestDetails,
 };
 pub use error::{Error, Result};
-pub use key::{PrivateKey, PublicKey, RsaKeySize, SignatureAlgorithm};
+#[cfg(feature = "pq")]
+pub use key::MlDsaParameterSet;
+pub use key::{PrivateKey, PublicKey, RsaKeySize, RsaSignatureHash, SignatureAlgorithm};
 pub use name::{
     DistinguishedName, DistinguishedNameAttribute, DistinguishedNameBuilder, DnsName,
     SubjectAltName,

@@ -98,11 +98,43 @@ pub(crate) fn verify_chain(
     }
 
     // SAFETY: The initialized context and all borrowed dependencies are live.
-    if unsafe { X509_verify_cert(context.as_ptr()) } == 1 {
-        Ok(())
-    } else {
-        Err(Error::Verification)
+    if unsafe { X509_verify_cert(context.as_ptr()) } != 1 {
+        return Err(Error::Verification);
     }
+    #[cfg(feature = "pq")]
+    validate_verified_chain_ml_dsa(&context)?;
+    Ok(())
+}
+
+#[cfg(feature = "pq")]
+fn validate_verified_chain_ml_dsa(context: &CertificateStoreContext) -> Result<()> {
+    // SAFETY: `context` is live and `X509_verify_cert` succeeded, so AWS-LC
+    // returns a borrowed verified chain ordered from leaf to trust anchor.
+    let chain = unsafe { aws_lc_sys::X509_STORE_CTX_get0_chain(context.as_ptr()) };
+    if chain.is_null() {
+        return Err(Error::Verification);
+    }
+    let stack = chain.cast::<OPENSSL_STACK>();
+    // SAFETY: `stack` is live and borrowed from `context`.
+    let count = unsafe { aws_lc_sys::OPENSSL_sk_num(stack) };
+    for index in 0..count.saturating_sub(1) {
+        // SAFETY: Both `index` and `index + 1` are in bounds of `stack`.
+        let subject =
+            unsafe { aws_lc_sys::OPENSSL_sk_value(stack, index) }.cast::<aws_lc_sys::X509>();
+        let issuer =
+            unsafe { aws_lc_sys::OPENSSL_sk_value(stack, index + 1) }.cast::<aws_lc_sys::X509>();
+        if subject.is_null() || issuer.is_null() {
+            return Err(Error::Verification);
+        }
+        // SAFETY: `subject` and `issuer` are live certificates borrowed from `context`.
+        let signature_nid = unsafe { aws_lc_sys::X509_get_signature_nid(subject) };
+        let issuer_key = unsafe { aws_lc_sys::X509_get0_pubkey(issuer) };
+        if issuer_key.is_null() {
+            return Err(Error::Verification);
+        }
+        super::x509::validate_ml_dsa_signature_key(signature_nid, issuer_key)?;
+    }
+    Ok(())
 }
 
 fn set_subject(

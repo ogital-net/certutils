@@ -1,4 +1,6 @@
-use certutils::{CertificateSigningRequest, DistinguishedName, DnsName, PrivateKey, RsaKeySize};
+use certutils::{
+    CertificateSigningRequest, DistinguishedName, DnsName, PrivateKey, RsaKeySize, RsaSignatureHash,
+};
 
 fn main() -> certutils::Result<()> {
     let key = PrivateKey::generate_rsa(RsaKeySize::Bits3072)?;
@@ -13,6 +15,7 @@ fn main() -> certutils::Result<()> {
         .subject(subject)
         .dns_name(DnsName::new("example.com")?)
         .dns_name(DnsName::new("www.example.com")?)
+        .rsa_signature_hash(RsaSignatureHash::Sha384)
         .build(&key)?;
 
     let parsed = CertificateSigningRequest::from_der(request.as_der())?;

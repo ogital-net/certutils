@@ -5,10 +5,10 @@ use aws_lc_sys::{
     d2i_X509, d2i_X509_REQ, i2d_X509, i2d_X509_REQ, ASN1_BIT_STRING_new, ASN1_BIT_STRING_set_bit,
     ASN1_INTEGER_new, ASN1_INTEGER_set_uint64, ASN1_INTEGER_to_BN, ASN1_TIME_new,
     ASN1_TIME_set_posix, ASN1_TIME_to_posix, BASIC_CONSTRAINTS_new, BN_bin2bn, BN_bn2bin,
-    BN_is_negative, BN_num_bytes, BN_to_ASN1_INTEGER, EVP_sha256, EVP_sha384,
+    BN_is_negative, BN_num_bytes, BN_to_ASN1_INTEGER, EVP_sha256, EVP_sha384, EVP_sha512,
     EXTENDED_KEY_USAGE_new, NID_basic_constraints, NID_client_auth, NID_ecdsa_with_SHA256,
-    NID_ecdsa_with_SHA384, NID_ext_key_usage, NID_ext_req, NID_key_usage, NID_ms_ext_req,
-    NID_server_auth, NID_sha256WithRSAEncryption, NID_sha384WithRSAEncryption,
+    NID_ecdsa_with_SHA384, NID_ecdsa_with_SHA512, NID_ext_key_usage, NID_ext_req, NID_key_usage,
+    NID_ms_ext_req, NID_server_auth, NID_sha256WithRSAEncryption, NID_sha384WithRSAEncryption,
     NID_subject_alt_name, OBJ_nid2obj, OBJ_obj2nid, OPENSSL_sk_new_null, OPENSSL_sk_push,
     PEM_write_bio_X509, PEM_write_bio_X509_REQ, RAND_bytes, X509V3_EXT_i2d, X509V3_get_d2i,
     X509_ALGOR_get0, X509_NAME_entry_count, X509_REQ_add_extensions, X509_REQ_get0_signature,
@@ -43,6 +43,7 @@ pub(crate) enum CertificateProfile {
 
 #[derive(Clone, Copy)]
 pub(crate) struct CertificateParams<'a> {
+    pub(crate) rsa_signature_hash: Option<crate::RsaSignatureHash>,
     pub(crate) subject: &'a DistinguishedName,
     pub(crate) not_before: i64,
     pub(crate) not_after: i64,
@@ -174,6 +175,12 @@ impl Certificate {
 
     pub(crate) fn verify_signature(&self, issuer_key: &PublicKey) -> Result<()> {
         let _errors = ErrorQueueGuard::new();
+        #[cfg(feature = "pq")]
+        {
+            // SAFETY: `self` and `issuer_key` are live for this call.
+            let signature_nid = unsafe { aws_lc_sys::X509_get_signature_nid(self.as_ptr()) };
+            validate_ml_dsa_signature_key(signature_nid, issuer_key.as_ptr())?;
+        }
         // SAFETY: Both handles remain live for the call.
         if unsafe { X509_verify(self.as_ptr(), issuer_key.as_ptr()) } == 1 {
             Ok(())
@@ -329,6 +336,12 @@ impl CertificateRequest {
         let _errors = ErrorQueueGuard::new();
         self.validate_signature_algorithm()?;
         let public_key = self.public_key()?;
+        #[cfg(feature = "pq")]
+        {
+            // SAFETY: `self` and `public_key` are live for this call.
+            let signature_nid = unsafe { aws_lc_sys::X509_REQ_get_signature_nid(self.as_ptr()) };
+            validate_ml_dsa_signature_key(signature_nid, public_key.as_ptr())?;
+        }
         // SAFETY: Both handles remain live for the call.
         if unsafe { X509_REQ_verify(self.as_ptr(), public_key.as_ptr()) } == 1 {
             Ok(())
@@ -351,8 +364,10 @@ impl CertificateRequest {
         subject_alt_names: &[SubjectAlternativeName],
         ca_request: Option<CaRequest>,
         key: &PrivateKey,
+        rsa_signature_hash: Option<crate::RsaSignatureHash>,
     ) -> Result<Self> {
         let _errors = ErrorQueueGuard::new();
+        let digest = signing_digest(key, rsa_signature_hash)?;
         // SAFETY: AWS-LC returns a new owned request.
         let request = unsafe { Self::from_raw(X509_REQ_new()) }?;
         // SAFETY: All inputs remain live; the setters copy or retain their
@@ -393,7 +408,6 @@ impl CertificateRequest {
             }
         }
 
-        let digest = signing_digest(key)?;
         // SAFETY: The request and key are live, and the digest is process-lifetime.
         if unsafe { X509_REQ_sign(request.as_ptr(), key.as_ptr(), digest) } <= 0 {
             return Err(Error::Crypto);
@@ -403,10 +417,28 @@ impl CertificateRequest {
     }
 }
 
-fn signing_digest(key: &PrivateKey) -> Result<*const aws_lc_sys::EVP_MD> {
-    match key.algorithm()? {
-        KeyAlgorithm::EcdsaP384Sha384 => Ok(unsafe { EVP_sha384() }),
-        KeyAlgorithm::EcdsaP256Sha256 | KeyAlgorithm::RsaPkcs1Sha256 => Ok(unsafe { EVP_sha256() }),
+fn signing_digest(
+    key: &PrivateKey,
+    rsa_hash: Option<crate::RsaSignatureHash>,
+) -> Result<*const aws_lc_sys::EVP_MD> {
+    use crate::RsaSignatureHash::{Sha256, Sha384};
+
+    match (key.algorithm()?, rsa_hash) {
+        (KeyAlgorithm::RsaPkcs1, Some(Sha256)) | (KeyAlgorithm::EcdsaP256Sha256, None) => {
+            Ok(unsafe { EVP_sha256() })
+        }
+        (KeyAlgorithm::RsaPkcs1, Some(Sha384)) | (KeyAlgorithm::EcdsaP384Sha384, None) => {
+            Ok(unsafe { EVP_sha384() })
+        }
+        (KeyAlgorithm::EcdsaP521Sha512, None) => Ok(unsafe { EVP_sha512() }),
+        #[cfg(feature = "pq")]
+        (KeyAlgorithm::MlDsa(_), None) => Ok(ptr::null()),
+        (KeyAlgorithm::RsaPkcs1, None) => Err(Error::InvalidRsaSignatureHash(
+            "must be specified when signing with an RSA key",
+        )),
+        (_, Some(_)) => Err(Error::InvalidRsaSignatureHash(
+            "can only be specified when signing with an RSA key",
+        )),
     }
 }
 
@@ -426,12 +458,36 @@ fn validate_signature_algorithm(algorithm: *const aws_lc_sys::X509_ALGOR) -> Res
     let nid = unsafe { OBJ_obj2nid(object) };
     // Accepted when reading certificates and CSRs. ECDSA carries no algorithm
     // parameters; RSA PKCS#1 v1.5 requires explicit NULL parameters.
-    let supported = ((nid == NID_ecdsa_with_SHA256 || nid == NID_ecdsa_with_SHA384)
+    let supported = ((nid == NID_ecdsa_with_SHA256
+        || nid == NID_ecdsa_with_SHA384
+        || nid == NID_ecdsa_with_SHA512)
         && parameter_type == V_ASN1_UNDEF)
         || ((nid == NID_sha256WithRSAEncryption || nid == NID_sha384WithRSAEncryption)
             && parameter_type == V_ASN1_NULL);
+    #[cfg(feature = "pq")]
+    let supported = supported
+        || (parameter_type == V_ASN1_UNDEF && super::pkey::ml_dsa_parameter_set(nid).is_some());
     if !supported {
         return Err(Error::UnsupportedAlgorithm);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "pq")]
+pub(super) fn validate_ml_dsa_signature_key(
+    signature_nid: i32,
+    key: *const aws_lc_sys::EVP_PKEY,
+) -> Result<()> {
+    let signature_params = super::pkey::ml_dsa_parameter_set(signature_nid);
+    // SAFETY: Callers pass a live EVP_PKEY for the duration of this call.
+    let key_params = if unsafe { aws_lc_sys::EVP_PKEY_id(key) } == aws_lc_sys::EVP_PKEY_PQDSA {
+        // SAFETY: The type check above establishes that `key` is a PQDSA key.
+        super::pkey::ml_dsa_parameter_set(unsafe { aws_lc_sys::EVP_PKEY_pqdsa_get_type(key) })
+    } else {
+        None
+    };
+    if signature_params != key_params {
+        return Err(Error::Verification);
     }
     Ok(())
 }
@@ -533,7 +589,7 @@ fn build_certificate(
         }
     }
 
-    let digest = signing_digest(issuer_key)?;
+    let digest = signing_digest(issuer_key, params.rsa_signature_hash)?;
     // SAFETY: The certificate and key are live, and the digest is process-lifetime.
     if unsafe { X509_sign(certificate.as_ptr(), issuer_key.as_ptr(), digest) } <= 0 {
         return Err(Error::Crypto);
@@ -816,10 +872,16 @@ mod tests {
         }
     }
 
+    fn test_rsa_hash(key: &PrivateKey) -> Option<crate::RsaSignatureHash> {
+        (key.algorithm().unwrap() == super::KeyAlgorithm::RsaPkcs1)
+            .then_some(crate::RsaSignatureHash::Sha256)
+    }
+
     fn self_signed_certificate(subject: &DistinguishedName, key: &PrivateKey) -> Certificate {
         Certificate::self_signed(
             CertificateParams {
                 subject,
+                rsa_signature_hash: test_rsa_hash(key),
                 not_before: 1_700_000_000,
                 not_after: 1_800_000_000,
                 serial_number: Some(&[1]),
@@ -838,6 +900,7 @@ mod tests {
         let certificate = Certificate::self_signed(
             CertificateParams {
                 subject: &subject,
+                rsa_signature_hash: None,
                 not_before: 1_700_000_000,
                 not_after: 1_800_000_000,
                 serial_number: Some(&[1]),
@@ -862,6 +925,7 @@ mod tests {
         Certificate::signed_by(
             CertificateParams {
                 subject: &subject,
+                rsa_signature_hash: test_rsa_hash(issuer_key),
                 not_before: 1_700_000_000,
                 not_after: 1_800_000_000,
                 serial_number: Some(&[2]),
@@ -1188,12 +1252,64 @@ mod tests {
     }
 
     #[test]
+    fn rsa_digest_selection() {
+        use crate::RsaSignatureHash::{Sha256, Sha384};
+
+        let key = PrivateKey::generate_rsa(2048).unwrap();
+        for (hash, nid) in [
+            (Sha256, super::NID_sha256WithRSAEncryption),
+            (Sha384, super::NID_sha384WithRSAEncryption),
+        ] {
+            assert_signer_uses_nid(&key, nid, Some(hash));
+        }
+    }
+
+    #[test]
     fn p384_signer_uses_sha384() {
-        let root_key = PrivateKey::generate_p384().unwrap();
-        let subject = DistinguishedName::new([(NameAttribute::Common, "P-384 Root")]).unwrap();
+        assert_signer_uses_nid(
+            &PrivateKey::generate_p384().unwrap(),
+            super::NID_ecdsa_with_SHA384,
+            None,
+        );
+    }
+
+    #[test]
+    fn p521_signer_uses_sha512() {
+        assert_signer_uses_nid(
+            &PrivateKey::generate_p521().unwrap(),
+            super::NID_ecdsa_with_SHA512,
+            None,
+        );
+    }
+
+    #[cfg(feature = "pq")]
+    #[test]
+    fn ml_dsa_signers_use_parameter_set_oids() {
+        use crate::MlDsaParameterSet::{MlDsa44, MlDsa65, MlDsa87};
+
+        for (parameter_set, nid) in [
+            (MlDsa44, aws_lc_sys::NID_MLDSA44),
+            (MlDsa65, aws_lc_sys::NID_MLDSA65),
+            (MlDsa87, aws_lc_sys::NID_MLDSA87),
+        ] {
+            assert_signer_uses_nid(
+                &PrivateKey::generate_ml_dsa(parameter_set).unwrap(),
+                nid,
+                None,
+            );
+        }
+    }
+
+    fn assert_signer_uses_nid(
+        root_key: &PrivateKey,
+        signature_nid: i32,
+        rsa_signature_hash: Option<crate::RsaSignatureHash>,
+    ) {
+        let subject = DistinguishedName::new([(NameAttribute::Common, "Test Root")]).unwrap();
         let root = Certificate::self_signed(
             CertificateParams {
                 subject: &subject,
+                rsa_signature_hash,
                 not_before: 1_700_000_000,
                 not_after: 1_800_000_000,
                 serial_number: Some(&[1]),
@@ -1202,32 +1318,45 @@ mod tests {
                     path_length: Some(1),
                 },
             },
-            &root_key,
+            root_key,
         )
         .unwrap();
-        let intermediate = test_issued_certificate(
-            &root,
-            &root_key,
-            &PrivateKey::generate_p256().unwrap(),
-            CertificateProfile::CertificateAuthority {
-                path_length: Some(0),
+        let intermediate_key = PrivateKey::generate_p256().unwrap().public_key().unwrap();
+        let intermediate = Certificate::signed_by(
+            CertificateParams {
+                subject: &subject,
+                rsa_signature_hash,
+                not_before: 1_700_000_000,
+                not_after: 1_800_000_000,
+                serial_number: Some(&[2]),
+                subject_alt_names: &[],
+                profile: CertificateProfile::CertificateAuthority {
+                    path_length: Some(0),
+                },
             },
-            &[],
-        );
-        let request = CertificateRequest::build(&subject, &[], None, &root_key).unwrap();
+            &intermediate_key,
+            &root,
+            root_key,
+        )
+        .unwrap();
+        let request =
+            CertificateRequest::build(&subject, &[], None, root_key, rsa_signature_hash).unwrap();
 
         let public_key = root_key.public_key().unwrap();
         for certificate in [&root, &intermediate] {
             assert_eq!(
                 unsafe { aws_lc_sys::X509_get_signature_nid(certificate.as_ptr()) },
-                super::NID_ecdsa_with_SHA384
+                signature_nid
             );
             certificate.verify_signature(&public_key).unwrap();
+            let parsed = Certificate::from_pem(&certificate.to_pem().unwrap()).unwrap();
+            parsed.verify_signature(&public_key).unwrap();
         }
         assert_eq!(
             unsafe { aws_lc_sys::X509_REQ_get_signature_nid(request.as_ptr()) },
-            super::NID_ecdsa_with_SHA384
+            signature_nid
         );
+        CertificateRequest::from_pem(&request.to_pem().unwrap()).unwrap();
     }
 
     #[test]
@@ -1238,7 +1367,8 @@ mod tests {
             PrivateKey::generate_p256().unwrap(),
             PrivateKey::generate_rsa(2048).unwrap(),
         ] {
-            let request = CertificateRequest::build(&subject, &[], None, &key).unwrap();
+            let request =
+                CertificateRequest::build(&subject, &[], None, &key, test_rsa_hash(&key)).unwrap();
             let certificate = self_signed_certificate(&subject, &key);
             // SAFETY: The request, certificate, and key are live test-owned
             // objects. AWS-LC supplies the process-lifetime SHA-384 descriptor.
@@ -1285,30 +1415,23 @@ mod tests {
     fn rejects_unsupported_signature_algorithms() {
         let subject = DistinguishedName::new([(NameAttribute::Common, "localhost")])
             .expect("name construction should succeed");
-        for key in [
-            PrivateKey::generate_p256().unwrap(),
-            PrivateKey::generate_rsa(2048).unwrap(),
-        ] {
-            let request = CertificateRequest::build(&subject, &[], None, &key).unwrap();
-            let certificate = self_signed_certificate(&subject, &key);
+        let p256 = PrivateKey::generate_p256().unwrap();
+        let rsa = PrivateKey::generate_rsa(2048).unwrap();
+        let cases: [(&PrivateKey, *const aws_lc_sys::EVP_MD); 3] = [
+            (&p256, unsafe { aws_lc_sys::EVP_sha224() }),
+            (&rsa, unsafe { aws_lc_sys::EVP_sha224() }),
+            (&rsa, unsafe { aws_lc_sys::EVP_sha512() }),
+        ];
+        for (key, digest) in cases {
+            let request =
+                CertificateRequest::build(&subject, &[], None, key, test_rsa_hash(key)).unwrap();
+            let certificate = self_signed_certificate(&subject, key);
             let public_key = key.public_key().unwrap();
             // SAFETY: Test-owned objects are live; signing and direct AWS-LC
             // verification establish a valid signature outside this crate's policy.
             unsafe {
-                assert!(
-                    aws_lc_sys::X509_REQ_sign(
-                        request.as_ptr(),
-                        key.as_ptr(),
-                        aws_lc_sys::EVP_sha512()
-                    ) > 0
-                );
-                assert!(
-                    aws_lc_sys::X509_sign(
-                        certificate.as_ptr(),
-                        key.as_ptr(),
-                        aws_lc_sys::EVP_sha512()
-                    ) > 0
-                );
+                assert!(aws_lc_sys::X509_REQ_sign(request.as_ptr(), key.as_ptr(), digest) > 0);
+                assert!(aws_lc_sys::X509_sign(certificate.as_ptr(), key.as_ptr(), digest) > 0);
                 assert_eq!(
                     aws_lc_sys::X509_REQ_verify(request.as_ptr(), public_key.as_ptr()),
                     1
@@ -1337,6 +1460,253 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "pq")]
+    fn forge_cert_with_ml_dsa_sigalg(
+        leaf_der: &[u8],
+        ca_key: &crate::PrivateKey,
+        signature_nid: i32,
+    ) -> Vec<u8> {
+        unsafe {
+            let mut cursor = leaf_der.as_ptr();
+            let x509 = Certificate::from_raw(aws_lc_sys::d2i_X509(
+                std::ptr::null_mut(),
+                &mut cursor,
+                super::der::input_length(leaf_der).unwrap(),
+            ))
+            .unwrap();
+            let alg =
+                super::Owned::from_raw(aws_lc_sys::X509_ALGOR_new(), aws_lc_sys::X509_ALGOR_free)
+                    .unwrap();
+            assert_eq!(
+                aws_lc_sys::X509_ALGOR_set0(
+                    alg.as_ptr(),
+                    aws_lc_sys::OBJ_nid2obj(signature_nid),
+                    aws_lc_sys::V_ASN1_UNDEF,
+                    std::ptr::null_mut(),
+                ),
+                1
+            );
+            assert_eq!(
+                aws_lc_sys::X509_set1_signature_algo(x509.as_ptr(), alg.as_ptr()),
+                1
+            );
+            let mut tbs_ptr: *mut u8 = std::ptr::null_mut();
+            let tbs_len = aws_lc_sys::i2d_re_X509_tbs(x509.as_ptr(), &mut tbs_ptr);
+            let tbs =
+                std::slice::from_raw_parts(tbs_ptr, usize::try_from(tbs_len).unwrap()).to_vec();
+            aws_lc_sys::OPENSSL_free(tbs_ptr.cast());
+
+            let ca_ffi = PrivateKey::from_pkcs8_der(&ca_key.to_pkcs8_der().unwrap()).unwrap();
+            let md_ctx =
+                super::Owned::from_raw(aws_lc_sys::EVP_MD_CTX_new(), aws_lc_sys::EVP_MD_CTX_free)
+                    .unwrap();
+            assert_eq!(
+                aws_lc_sys::EVP_DigestSignInit(
+                    md_ctx.as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    ca_ffi.as_ptr(),
+                ),
+                1
+            );
+            let mut sig_len = 0;
+            assert_eq!(
+                aws_lc_sys::EVP_DigestSign(
+                    md_ctx.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut sig_len,
+                    tbs.as_ptr(),
+                    tbs.len(),
+                ),
+                1
+            );
+            let mut sig = vec![0u8; sig_len];
+            assert_eq!(
+                aws_lc_sys::EVP_DigestSign(
+                    md_ctx.as_ptr(),
+                    sig.as_mut_ptr(),
+                    &mut sig_len,
+                    tbs.as_ptr(),
+                    tbs.len(),
+                ),
+                1
+            );
+            assert_eq!(
+                aws_lc_sys::X509_set1_signature_value(x509.as_ptr(), sig.as_ptr(), sig_len),
+                1
+            );
+            x509.to_der().unwrap()
+        }
+    }
+
+    #[cfg(feature = "pq")]
+    #[test]
+    fn rejects_mismatched_ml_dsa_signature_algorithm_and_key() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let key65 = crate::PrivateKey::generate_ml_dsa(crate::MlDsaParameterSet::MlDsa65).unwrap();
+        let csr = crate::CertificateSigningRequest::builder()
+            .dns_name(crate::DnsName::new("example.com").unwrap())
+            .build(&key65)
+            .unwrap();
+        let mut csr_der = csr.as_der().to_vec();
+        let oid65 = [
+            0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
+        ];
+        let oid44 = [
+            0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11,
+        ];
+        let sig_oid_pos = csr_der
+            .windows(oid65.len())
+            .rposition(|window| window == oid65)
+            .expect("CSR should contain outer ML-DSA-65 signature algorithm OID");
+        csr_der[sig_oid_pos..sig_oid_pos + oid65.len()].copy_from_slice(&oid44);
+        assert!(matches!(
+            crate::CertificateSigningRequest::from_der(&csr_der),
+            Err(crate::Error::Verification)
+        ));
+
+        let validity = crate::Validity::new(
+            UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+        )
+        .unwrap();
+        let ca = crate::Certificate::builder(
+            crate::DistinguishedName::builder()
+                .common_name("PQ CA")
+                .build()
+                .unwrap(),
+            validity,
+            crate::CertificateProfile::CertificateAuthority { path_length: None },
+        )
+        .self_signed(&key65)
+        .unwrap();
+        let leaf = crate::Certificate::builder(
+            crate::DistinguishedName::builder()
+                .common_name("localhost")
+                .build()
+                .unwrap(),
+            validity,
+            crate::CertificateProfile::Server,
+        )
+        .dns_name(crate::DnsName::new("localhost").unwrap())
+        .signed_by(&key65.public_key().unwrap(), &ca, &key65)
+        .unwrap();
+
+        let forged_der =
+            forge_cert_with_ml_dsa_sigalg(leaf.as_der(), &key65, aws_lc_sys::NID_MLDSA44);
+        let forged = crate::Certificate::from_der(&forged_der).unwrap();
+        assert!(matches!(
+            forged.verify_signature(&ca.public_key().unwrap()),
+            Err(crate::Error::Verification)
+        ));
+        let verifier = crate::CertificateVerifier::new([ca]);
+        let options = crate::VerificationOptions::new(crate::VerificationPurpose::TlsServer)
+            .at_time(UNIX_EPOCH + Duration::from_secs(1_750_000_000))
+            .subject(crate::SubjectAltName::Dns(
+                crate::DnsName::new("localhost").unwrap(),
+            ));
+        assert!(matches!(
+            verifier.verify(&forged, &[], &options),
+            Err(crate::Error::Verification)
+        ));
+    }
+
+    #[cfg(not(feature = "pq"))]
+    #[test]
+    fn rejects_ml_dsa_certificates_and_requests_without_pq_feature() {
+        let context = unsafe {
+            super::Owned::from_raw(
+                aws_lc_sys::EVP_PKEY_CTX_new_id(aws_lc_sys::EVP_PKEY_PQDSA, std::ptr::null_mut()),
+                aws_lc_sys::EVP_PKEY_CTX_free,
+            )
+            .unwrap()
+        };
+        let mut raw_key = std::ptr::null_mut();
+        let key = unsafe {
+            assert_eq!(aws_lc_sys::EVP_PKEY_keygen_init(context.as_ptr()), 1);
+            assert_eq!(
+                aws_lc_sys::EVP_PKEY_CTX_pqdsa_set_params(
+                    context.as_ptr(),
+                    aws_lc_sys::NID_MLDSA44
+                ),
+                1
+            );
+            assert_eq!(
+                aws_lc_sys::EVP_PKEY_keygen(context.as_ptr(), &mut raw_key),
+                1
+            );
+            PrivateKey::from_raw(raw_key).unwrap()
+        };
+        let subject = DistinguishedName::new([(NameAttribute::Common, "PQ Test")]).unwrap();
+        let request = unsafe { CertificateRequest::from_raw(aws_lc_sys::X509_REQ_new()).unwrap() };
+        let certificate = unsafe { Certificate::from_raw(aws_lc_sys::X509_new()).unwrap() };
+        let serial = super::serial_number(&[1]).unwrap();
+        let not_before = super::asn1_time(1_700_000_000).unwrap();
+        let not_after = super::asn1_time(1_800_000_000).unwrap();
+        unsafe {
+            assert_eq!(aws_lc_sys::X509_REQ_set_version(request.as_ptr(), 0), 1);
+            assert_eq!(
+                aws_lc_sys::X509_REQ_set_subject_name(request.as_ptr(), subject.as_ptr()),
+                1
+            );
+            assert_eq!(
+                aws_lc_sys::X509_REQ_set_pubkey(request.as_ptr(), key.as_ptr()),
+                1
+            );
+            assert!(
+                aws_lc_sys::X509_REQ_sign(request.as_ptr(), key.as_ptr(), std::ptr::null()) > 0
+            );
+
+            assert_eq!(aws_lc_sys::X509_set_version(certificate.as_ptr(), 2), 1);
+            assert_eq!(
+                aws_lc_sys::X509_set_serialNumber(certificate.as_ptr(), serial.as_ptr()),
+                1
+            );
+            assert_eq!(
+                aws_lc_sys::X509_set_subject_name(certificate.as_ptr(), subject.as_ptr()),
+                1
+            );
+            assert_eq!(
+                aws_lc_sys::X509_set_issuer_name(certificate.as_ptr(), subject.as_ptr()),
+                1
+            );
+            assert_eq!(
+                aws_lc_sys::X509_set1_notBefore(certificate.as_ptr(), not_before.as_ptr()),
+                1
+            );
+            assert_eq!(
+                aws_lc_sys::X509_set1_notAfter(certificate.as_ptr(), not_after.as_ptr()),
+                1
+            );
+            assert_eq!(
+                aws_lc_sys::X509_set_pubkey(certificate.as_ptr(), key.as_ptr()),
+                1
+            );
+            assert!(
+                aws_lc_sys::X509_sign(certificate.as_ptr(), key.as_ptr(), std::ptr::null()) > 0
+            );
+        }
+
+        assert!(matches!(
+            crate::CertificateSigningRequest::from_der(&request.to_der().unwrap()),
+            Err(crate::Error::Unsupported { .. })
+        ));
+        assert!(matches!(
+            crate::CertificateSigningRequest::from_pem(&request.to_pem().unwrap()),
+            Err(crate::Error::Unsupported { .. })
+        ));
+        assert!(matches!(
+            crate::Certificate::from_der(&certificate.to_der().unwrap()),
+            Err(crate::Error::Unsupported { .. })
+        ));
+        assert!(matches!(
+            crate::Certificate::from_pem(&certificate.to_pem().unwrap()),
+            Err(crate::Error::Unsupported { .. })
+        ));
+    }
+
     #[test]
     fn enforces_empty_subject_rules() {
         let key = PrivateKey::generate_p256().expect("key generation should succeed");
@@ -1344,6 +1714,7 @@ mod tests {
             .expect("empty name construction should succeed");
         let base_params = CertificateParams {
             subject: &subject,
+            rsa_signature_hash: None,
             not_before: 1_700_000_000,
             not_after: 1_800_000_000,
             serial_number: Some(&[1]),
@@ -1388,6 +1759,7 @@ mod tests {
         let issuer = Certificate::self_signed(
             CertificateParams {
                 subject: &issuer_subject,
+                rsa_signature_hash: None,
                 not_before: 1_700_000_000,
                 not_after: 1_800_000_000,
                 serial_number: Some(&[1]),
@@ -1407,6 +1779,7 @@ mod tests {
             Certificate::signed_by(
                 CertificateParams {
                     subject: &subject,
+                    rsa_signature_hash: None,
                     not_before: 1_700_000_000,
                     not_after: 1_800_000_000,
                     serial_number: Some(&[2]),
@@ -1428,7 +1801,7 @@ mod tests {
             .expect("name construction should succeed");
         let names = [SubjectAlternativeName::Dns("localhost".to_owned())];
 
-        let request = CertificateRequest::build(&subject, &names, None, &key)
+        let request = CertificateRequest::build(&subject, &names, None, &key, None)
             .expect("request construction should succeed");
         request
             .verify_signature()
@@ -1457,7 +1830,7 @@ mod tests {
             X509_REQ_get_extensions,
         };
 
-        let key = crate::PrivateKey::generate().unwrap();
+        let key = crate::PrivateKey::generate_p256().unwrap();
         let subject = crate::DistinguishedName::builder()
             .common_name("Issuing CA")
             .build()
@@ -1527,6 +1900,7 @@ mod tests {
         let ca = Certificate::self_signed(
             CertificateParams {
                 subject: &ca_subject,
+                rsa_signature_hash: None,
                 not_before: 1_700_000_000,
                 not_after: 1_800_000_000,
                 serial_number: Some(&[1]),
@@ -1557,6 +1931,7 @@ mod tests {
         let leaf = Certificate::signed_by(
             CertificateParams {
                 subject: &leaf_subject,
+                rsa_signature_hash: None,
                 not_before: 1_700_000_000,
                 not_after: 1_800_000_000,
                 serial_number: None,

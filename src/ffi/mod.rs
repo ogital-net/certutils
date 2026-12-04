@@ -30,6 +30,7 @@ pub(crate) enum Error {
     Allocation,
     Crypto,
     InvalidEncoding,
+    InvalidRsaSignatureHash(&'static str),
     UnsupportedAlgorithm,
     UnsupportedNameAttribute,
     UnsupportedSubjectAltName,

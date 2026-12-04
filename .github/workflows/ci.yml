@@ -68,6 +68,10 @@ jobs:
         include:
           - toolchain: "1.71.0"
             features: "--no-default-features"
+          - toolchain: "1.71.0"
+            features: "--features pq"
+          - toolchain: "1.88.0"
+            features: "--features jose4rs"
           - toolchain: "1.88.0"
             features: "--all-features"
     steps:
@@ -77,5 +81,5 @@ jobs:
           toolchain: ${{ matrix.toolchain }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: msrv-${{ matrix.toolchain }}
+          key: msrv-${{ matrix.toolchain }}-${{ matrix.features }}
       - run: cargo test --locked ${{ matrix.features }}

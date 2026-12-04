@@ -22,7 +22,8 @@ include = [
 [features]
 default = []
 jose4rs = ["dep:jose4rs"]
+pq = []
 
 [dependencies]
-aws-lc-sys = ">=0.40, <2"
-jose4rs = { version = ">=0.7", optional = true, default-features = false, features = ["aws-lc", "base64-simd"] }
+aws-lc-sys = ">=0.42, <2"
+jose4rs = { version = ">=0.7", optional = true, default-features = false, features = ["aws-lc", "base64-simd", "pq-ml-dsa"] }
