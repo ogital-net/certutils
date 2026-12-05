@@ -1,6 +1,6 @@
 [package]
 name = "certutils"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.71.0"
 description = "High-level X.509 certificate, CSR, and key utilities backed by AWS-LC"
